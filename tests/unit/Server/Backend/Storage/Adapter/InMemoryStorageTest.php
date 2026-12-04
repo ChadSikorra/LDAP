@@ -22,6 +22,8 @@ use FreeDSx\Ldap\Schema\SchemaResource;
 use FreeDSx\Ldap\Server\Backend\Storage\Adapter\InMemoryStorage;
 use FreeDSx\Ldap\Server\Backend\Storage\Link\LinkDelta;
 use FreeDSx\Ldap\Server\Backend\Storage\Schema\LinkedAttributes;
+use FreeDSx\Ldap\Search\Filter\AndFilter;
+use FreeDSx\Ldap\Server\Backend\Storage\Search\Options\ListScope;
 use FreeDSx\Ldap\Server\Backend\Storage\StorageListOptions;
 use FreeDSx\Ldap\Server\Config\Storage\InMemoryStorageConfig;
 use FreeDSx\Ldap\Server\Config\Storage\StorageConfigInterface;
@@ -370,6 +372,49 @@ final class InMemoryStorageTest extends TestCase
         );
     }
 
+    public function test_list_skips_an_excluded_reserved_context(): void
+    {
+        $storage = new InMemoryStorage();
+        $storage->store(EntryFixture::withUuid(Entry::fromArray(
+            'dc=example,dc=com',
+            ['objectClass' => ['domain'], 'dc' => ['example']],
+        )));
+        $storage->store(EntryFixture::withUuid(Entry::fromArray(
+            'cn=config',
+            ['objectClass' => ['top'], 'cn' => ['config']],
+        )));
+        $storage->store(EntryFixture::withUuid(Entry::fromArray(
+            'cn=server,cn=config',
+            ['objectClass' => ['top'], 'cn' => ['server']],
+        )));
+
+        $entries = iterator_to_array($storage->list(new StorageListOptions(
+            scope: new ListScope(
+                baseDn: new Dn(''),
+                subtree: true,
+                excludedSuffixes: [new Dn('cn=config')],
+            ),
+            filter: new AndFilter(),
+        ))->entries());
+        $dns = array_map(
+            static fn(Entry $entry): string => $entry->getDn()->toString(),
+            $entries,
+        );
+
+        self::assertContains(
+            'dc=example,dc=com',
+            $dns,
+        );
+        self::assertNotContains(
+            'cn=config',
+            $dns,
+        );
+        self::assertNotContains(
+            'cn=server,cn=config',
+            $dns,
+        );
+    }
+
     public function test_list_returns_all_entries(): void
     {
         $entries = iterator_to_array($this->subject->list(StorageListOptions::matchAll(new Dn(''), true))->entries());
@@ -678,7 +723,7 @@ final class InMemoryStorageTest extends TestCase
     {
         self::assertSame(
             [],
-            (new InMemoryStorage())->namingContexts(),
+            (new InMemoryStorage())->rootDnList(),
         );
     }
 
@@ -692,7 +737,7 @@ final class InMemoryStorageTest extends TestCase
 
         $contexts = array_map(
             fn(Dn $dn): string => $dn->toString(),
-            $storage->namingContexts(),
+            $storage->rootDnList(),
         );
 
         sort($contexts);
@@ -710,7 +755,7 @@ final class InMemoryStorageTest extends TestCase
 
         $contexts = array_map(
             fn(Dn $dn): string => $dn->toString(),
-            $storage->namingContexts(),
+            $storage->rootDnList(),
         );
 
         self::assertSame(

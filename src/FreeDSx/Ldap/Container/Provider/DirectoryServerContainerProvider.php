@@ -47,6 +47,7 @@ use FreeDSx\Ldap\Server\AccessControl\BackendAwareInterface;
 use FreeDSx\Ldap\Server\AccessControl\ConfidentialAttributeAccessControl;
 use FreeDSx\Ldap\Server\AccessControl\WithheldAttributePolicy;
 use FreeDSx\Ldap\Server\AccessControl\PrivilegedBypassAccessControl;
+use FreeDSx\Ldap\Server\AccessControl\ReservedContextAccessControl;
 use FreeDSx\Ldap\Server\AccessControl\ReloadableAccessControl;
 use FreeDSx\Ldap\Server\AccessControl\RuleBasedAccessControl;
 use FreeDSx\Ldap\Server\Backend\NonResettable;
@@ -54,6 +55,7 @@ use FreeDSx\Ldap\Server\Backend\Storage\Adapter\InMemoryStorage;
 use FreeDSx\Ldap\Server\Backend\Storage\Adapter\Pdo\Connection\PdoConnection;
 use FreeDSx\Ldap\Server\Backend\Storage\Adapter\Pdo\Query\EntryLister;
 use FreeDSx\Ldap\Server\Backend\Storage\Adapter\Pdo\Query\EntryReader;
+use FreeDSx\Ldap\Server\Backend\Storage\Adapter\Pdo\Writer\EntryWriter;
 use FreeDSx\Ldap\Server\Backend\Storage\Adapter\Writer\SerializedEntryWriter;
 use FreeDSx\Ldap\Server\Backend\Storage\Adapter\Writer\WriterQueueInterface;
 use FreeDSx\Ldap\Server\Backend\Storage\Capability\DeferredLinksInterface;
@@ -148,8 +150,12 @@ use FreeDSx\Ldap\Server\Initialization\RequirementInterface;
 use FreeDSx\Ldap\Server\Backend\Write\Replay\ReplayWriteHandler;
 use FreeDSx\Ldap\Server\Backend\Write\WriteOperationDispatcher;
 use FreeDSx\Ldap\Server\Backend\Write\Routing\WriteRequestRouter;
+use FreeDSx\Ldap\Server\Configuration\Directory\ConfigContextBuilder;
+use FreeDSx\Ldap\Server\Configuration\Directory\ConfigContextInitializer;
 use FreeDSx\Ldap\Server\Logging\ConnectionContext;
 use FreeDSx\Ldap\Server\Logging\EventLogger;
+use FreeDSx\Ldap\Server\NamingContext\NamingContextRegistry;
+use FreeDSx\Ldap\Server\NamingContext\NamingContextResolver;
 use FreeDSx\Ldap\Server\Metrics\MetricsRecorderInterface;
 use FreeDSx\Ldap\Server\Logging\OperationAuditor;
 use FreeDSx\Ldap\Protocol\ServerProtocolHandler\AssertionEvaluator;
@@ -226,6 +232,15 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
             SearchStreamBuilder::class => $this->makeSearchStreamBuilder(...),
             LdapImporter::class => $this->makeLdapImporter(...),
             LdifParser::class => static fn(): LdifParser => new LdifParser(),
+            NamingContextRegistry::class => static fn(): NamingContextRegistry => NamingContextRegistry::forServerDefaults(),
+            NamingContextResolver::class => static fn(Container $c): NamingContextResolver => new NamingContextResolver(
+                $c->get(ReadEntryInterface::class),
+                $c->get(NamingContextRegistry::class),
+            ),
+            ConfigContextBuilder::class => static fn(Container $c): ConfigContextBuilder => new ConfigContextBuilder(
+                $c->get(ServerOptions::class),
+            ),
+            ConfigContextInitializer::class => $this->makeConfigContextInitializer(...),
             EntryLocator::class => static fn(Container $c): EntryLocator => new EntryLocator(
                 $c->get(ReadEntryInterface::class),
             ),
@@ -307,12 +322,15 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
     {
         $configured = $container->get(ReloadableAccessControl::class);
 
-        $acl = new PrivilegedBypassAccessControl(new ConfidentialAttributeAccessControl(
-            $configured,
-            new WithheldAttributePolicy(
+        $acl = new PrivilegedBypassAccessControl(new ReservedContextAccessControl(
+            new ConfidentialAttributeAccessControl(
                 $configured,
-                $container->get(ServerOptions::class)->getSchema(),
+                new WithheldAttributePolicy(
+                    $configured,
+                    $container->get(ServerOptions::class)->getSchema(),
+                ),
             ),
+            $container->get(NamingContextRegistry::class),
         ));
 
         // Both wrappers pass this inward, so the configured policy is the one that actually receives it.
@@ -458,7 +476,7 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
     {
         return new DirectoryDumper(
             $container->get(SubtreeEnumerator::class),
-            $container->get(ReadEntryInterface::class)->namingContexts(),
+            $container->get(ReadEntryInterface::class)->rootDnList(),
             $container->get(FilterEvaluatorInterface::class),
             $container->get(LinkedLeafWitness::class),
             $container->get(AttributeTypeSpelling::class),
@@ -619,6 +637,27 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
     /**
      * Bulk loading reuses the write path's add operation, so it cannot drift from the wire path.
      */
+    private function makeConfigContextInitializer(Container $container): ConfigContextInitializer
+    {
+        return new ConfigContextInitializer(
+            $container->get(ConfigContextBuilder::class),
+            $this->startupWrites($container),
+        );
+    }
+
+    /**
+     * The writer the server builds its own entries with at startup, before any worker's coroutine exists.
+     */
+    private function startupWrites(Container $container): WriteEntryInterface
+    {
+        $writes = $container->get(WriteEntryInterface::class);
+
+        // Startup has no concurrent writes to serialise, so skip the serializer, which a worker's coroutine drives.
+        return $writes instanceof SerializedEntryWriter
+            ? $container->get(EntryWriter::class)
+            : $writes;
+    }
+
     private function makeLdapImporter(Container $container): LdapImporter
     {
         $options = $container->get(ServerOptions::class);
@@ -818,6 +857,9 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
                     $container->get(ServerOptions::class)->getPasswordConfig()->getStorage(),
                 ),
                 new CleartextBindAdvisory($container->get(ServerOptions::class)),
+            ],
+            [
+                $container->get(ConfigContextInitializer::class),
             ],
         );
     }
