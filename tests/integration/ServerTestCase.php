@@ -163,15 +163,10 @@ class ServerTestCase extends LdapTestCase
             ];
         }
 
-        $process = new Process($processArgs);
-        $process->start();
-        self::waitForProcess(
-            $process,
-            'server starting...',
+        $this->overrideProcess = self::startServerProcess(
+            $processArgs,
             $this->serverStartupSeconds(),
         );
-
-        $this->overrideProcess = $process;
         $this->client = $this->buildClient($transport);
     }
 
@@ -371,11 +366,34 @@ class ServerTestCase extends LdapTestCase
             ...$extraArgs,
         ];
 
+        self::$sharedProcess = self::startServerProcess($processArgs);
+    }
+
+    /**
+     * Starts a server and waits for it to listen, stopping one that never does before it can take the port from later servers.
+     *
+     * @param list<string> $processArgs
+     */
+    private static function startServerProcess(
+        array $processArgs,
+        int $maxWaitSeconds = self::SERVER_MAX_WAIT_SECONDS,
+    ): Process {
         $process = new Process($processArgs);
         $process->start();
-        self::waitForProcess($process, 'server starting...');
 
-        self::$sharedProcess = $process;
+        try {
+            self::waitForProcess(
+                $process,
+                'server starting...',
+                $maxWaitSeconds,
+            );
+        } catch (\Throwable $e) {
+            self::stopProcessTree($process);
+
+            throw $e;
+        }
+
+        return $process;
     }
 
     /**

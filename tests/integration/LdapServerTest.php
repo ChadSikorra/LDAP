@@ -55,6 +55,10 @@ final class LdapServerTest extends ServerTestCase
      */
     private const PHP_EVALUATED_FILTER = '(&(employeeNumber=*)(name=*))';
 
+    private const MONITOR_WAIT_SECONDS = 5;
+
+    private const MONITOR_POLL_MICROSECONDS = 50_000;
+
     public static function setUpBeforeClass(): void
     {
         parent::setUpBeforeClass();
@@ -1649,7 +1653,10 @@ final class LdapServerTest extends ServerTestCase
 
             $this->assertSame(
                 ['1'],
-                $this->monitorValues('configReloadCount'),
+                $this->waitForMonitorValues(
+                    'configReloadCount',
+                    '1',
+                ),
             );
             $this->assertNotNull($this->monitorEntry()->get('configReloadTime'));
         } finally {
@@ -1773,6 +1780,28 @@ final class LdapServerTest extends ServerTestCase
         }
 
         self::fail('The cn=monitor entry was not served.');
+    }
+
+    /**
+     * Polls cn=monitor until the attribute holds the value and returns what it last read, since a reload is logged before its count is published.
+     *
+     * @return list<string>
+     */
+    private function waitForMonitorValues(
+        string $attribute,
+        string $value,
+    ): array {
+        $deadline = microtime(true) + self::MONITOR_WAIT_SECONDS;
+
+        do {
+            $values = $this->monitorValues($attribute);
+            if (in_array($value, $values, true)) {
+                return $values;
+            }
+            usleep(self::MONITOR_POLL_MICROSECONDS);
+        } while (microtime(true) < $deadline);
+
+        return $values;
     }
 
     /**
