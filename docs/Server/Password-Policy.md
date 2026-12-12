@@ -248,7 +248,8 @@ restriction would otherwise leave it no permitted operation.
 ### Safe Modify
 
 When `pwdSafeModify` is `TRUE`, a change must supply the current password. A missing existing password returns
-`mustSupplyOldPassword` (`INSUFFICIENT_ACCESS_RIGHTS`). A supplied-but-incorrect one returns `INVALID_CREDENTIALS`.
+`mustSupplyOldPassword` (`INSUFFICIENT_ACCESS_RIGHTS`). A supplied-but-incorrect one returns `INVALID_CREDENTIALS`
+before quality, history, or minimum age are evaluated.
 
 ### Self-Service Changes
 
@@ -269,9 +270,10 @@ With `pwdMaxAge` set, a password expires that many seconds after `pwdChangedTime
 
 ### Account Lockout
 
-When `pwdLockout` is `TRUE`, each failed bind is recorded in `pwdFailureTime`. Reaching `pwdMaxFailure` failures locks
-the account by setting `pwdAccountLockedTime`. `pwdFailureCountInterval`, when set, only counts failures within that
-recent window.
+When `pwdLockout` is `TRUE`, each failed bind or failed old-password verification (via Password Modify or
+`pwdSafeModify`) is recorded in `pwdFailureTime`. Reaching `pwdMaxFailure` failures locks the account by setting
+`pwdAccountLockedTime`, and refuses further old-password checks while the account cannot bind.
+`pwdFailureCountInterval`, when set, only counts failures within that recent window.
 
 Only the most recent failures are kept, oldest discarded first, so the attribute cannot grow with every failed bind.
 The number kept is the largest of `pwdMaxFailure`, `pwdMaxRecordedFailure`, and the default of 16 otherwise (to properly respect binding delays).
@@ -334,10 +336,10 @@ no target. A delete needs that read: the server refuses a value-level change to 
 ### Failed Bind Delay
 
 When both `pwdMinDelay` and `pwdMaxDelay` are set to positive values, the server delays the response to a failed
-bind to slow brute-force attempts. The delay starts at `pwdMinDelay` seconds on the first consecutive failure and
-doubles with each subsequent failure, capped at `pwdMaxDelay`. A bind the policy refuses outright (a locked or idle
-account, or one outside its validity window) also waits `pwdMinDelay`, which keeps it from answering faster than a wrong
-password.
+bind or failed old-password check to slow brute-force attempts. The delay starts at `pwdMinDelay` seconds on the first
+consecutive failure and doubles with each subsequent failure, capped at `pwdMaxDelay`. A bind or old-password check the
+policy refuses outright (a locked or idle account, or one outside its validity window) also waits `pwdMinDelay`, which
+keeps it from answering faster than a wrong password.
 
 Note: Either value unset or `0` disables the delay (the default).
 

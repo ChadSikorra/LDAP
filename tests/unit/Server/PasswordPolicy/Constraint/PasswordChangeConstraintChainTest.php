@@ -15,13 +15,18 @@ namespace Tests\Unit\FreeDSx\Ldap\Server\PasswordPolicy\Constraint;
 
 use FreeDSx\Ldap\Control\PwdPolicyError;
 use FreeDSx\Ldap\Operation\ResultCode;
+use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\AllowUserChangeConstraint;
+use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\MinAgeConstraint;
 use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\PasswordChangeAttempt;
 use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\PasswordChangeConstraint;
 use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\PasswordChangeConstraintChain;
+use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\SafeModifyConstraint;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
 use FreeDSx\Ldap\Server\PasswordPolicy\Decision\PasswordPolicyOutcome;
+use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordChangeRules;
 use FreeDSx\Ldap\Server\PasswordPolicy\UserPasswordState;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\FreeDSx\Ldap\Clock\FrozenClock;
 use Tests\Support\FreeDSx\Ldap\Server\PasswordPolicy\RecordingPasswordChangeConstraint;
 
 final class PasswordChangeConstraintChainTest extends TestCase
@@ -128,6 +133,130 @@ final class PasswordChangeConstraintChainTest extends TestCase
         self::assertSame(
             [$given],
             $constraint->invocations,
+        );
+    }
+
+    public function test_staged_chain_evaluates_each_stage_independently(): void
+    {
+        $auth = $this->stubConstraint(PasswordPolicyOutcome::deny(
+            PwdPolicyError::PASSWORD_MOD_NOT_ALLOWED,
+            ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+            'auth',
+        ));
+        $safe = $this->stubConstraint(PasswordPolicyOutcome::deny(
+            PwdPolicyError::MUST_SUPPLY_OLD_PASSWORD,
+            ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+            'safe',
+        ));
+        $op = $this->stubConstraint(PasswordPolicyOutcome::deny(
+            PwdPolicyError::PASSWORD_TOO_YOUNG,
+            ResultCode::CONSTRAINT_VIOLATION,
+            'op',
+        ));
+        $value = $this->stubConstraint(PasswordPolicyOutcome::deny(
+            PwdPolicyError::PASSWORD_TOO_SHORT,
+            ResultCode::CONSTRAINT_VIOLATION,
+            'value',
+        ));
+        $chain = PasswordChangeConstraintChain::staged(
+            authorization: [$auth],
+            safeModify: [$safe],
+            operation: [$op],
+            value: [$value],
+        );
+        $attempt = $this->attempt();
+
+        self::assertSame(
+            [
+                PwdPolicyError::PASSWORD_MOD_NOT_ALLOWED,
+                PwdPolicyError::MUST_SUPPLY_OLD_PASSWORD,
+                PwdPolicyError::PASSWORD_TOO_YOUNG,
+                PwdPolicyError::PASSWORD_TOO_SHORT,
+            ],
+            [
+                $chain->evaluateAuthorization($attempt)->errorCode,
+                $chain->evaluateSafeModify($attempt)->errorCode,
+                $chain->evaluateOperation($attempt)->errorCode,
+                $chain->evaluateValue($attempt)->errorCode,
+            ],
+        );
+    }
+
+    public function test_flat_constructor_routes_built_in_constraints_to_their_stages(): void
+    {
+        $clock = FrozenClock::fromString('2026-05-20T12:00:00Z');
+        $chain = new PasswordChangeConstraintChain([
+            new AllowUserChangeConstraint(),
+            new SafeModifyConstraint(),
+            new MinAgeConstraint($clock),
+        ]);
+        $attempt = $this->attempt(
+            state: new UserPasswordState(changedAt: $clock->now()->modify('-10 minutes')),
+            policy: new PasswordPolicy(change: new PasswordChangeRules(
+                minAge: 3600,
+                allowUserChange: false,
+                safeModify: true,
+            )),
+            oldPassword: null,
+        );
+
+        self::assertSame(
+            [
+                PwdPolicyError::PASSWORD_MOD_NOT_ALLOWED,
+                PwdPolicyError::MUST_SUPPLY_OLD_PASSWORD,
+                PwdPolicyError::PASSWORD_TOO_YOUNG,
+                null,
+            ],
+            [
+                $chain->evaluateAuthorization($attempt)->errorCode,
+                $chain->evaluateSafeModify($attempt)->errorCode,
+                $chain->evaluateOperation($attempt)->errorCode,
+                $chain->evaluateValue($attempt)->errorCode,
+            ],
+        );
+    }
+
+    public function test_staged_value_only_keeps_built_in_constraints_in_value_stage(): void
+    {
+        $clock = FrozenClock::fromString('2026-05-20T12:00:00Z');
+        $chain = PasswordChangeConstraintChain::staged(
+            value: [new MinAgeConstraint($clock)],
+        );
+        $attempt = $this->attempt(
+            state: new UserPasswordState(changedAt: $clock->now()->modify('-10 minutes')),
+            policy: new PasswordPolicy(change: new PasswordChangeRules(minAge: 3600)),
+        );
+
+        self::assertSame(
+            [
+                null,
+                PwdPolicyError::PASSWORD_TOO_YOUNG,
+            ],
+            [
+                $chain->evaluateOperation($attempt)->errorCode,
+                $chain->evaluateValue($attempt)->errorCode,
+            ],
+        );
+    }
+
+    public function test_flat_constructor_preserves_caller_order_in_evaluate(): void
+    {
+        $first = $this->stubConstraint(PasswordPolicyOutcome::deny(
+            PwdPolicyError::PASSWORD_TOO_SHORT,
+            ResultCode::CONSTRAINT_VIOLATION,
+            'first',
+        ));
+        $chain = new PasswordChangeConstraintChain([
+            $first,
+            new AllowUserChangeConstraint(),
+        ]);
+        $attempt = $this->attempt(
+            policy: new PasswordPolicy(change: new PasswordChangeRules(allowUserChange: false)),
+        );
+
+        self::assertSame(
+            PwdPolicyError::PASSWORD_TOO_SHORT,
+            $chain->evaluate($attempt)->errorCode,
         );
     }
 

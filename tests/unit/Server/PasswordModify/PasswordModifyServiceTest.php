@@ -42,21 +42,33 @@ use FreeDSx\Ldap\Server\Configuration\Directory\SeededEntries;
 use FreeDSx\Ldap\Server\Logging\EventLogger;
 use FreeDSx\Ldap\Server\Logging\EventLogPolicy;
 use FreeDSx\Ldap\Server\PasswordPolicy\Account\AccountChangeReporter;
+use FreeDSx\Ldap\Server\PasswordPolicy\Account\AccountState;
+use FreeDSx\Ldap\Server\PasswordPolicy\Account\AccountStateEvaluator;
+use FreeDSx\Ldap\Server\PasswordPolicy\Attempt\PasswordBindAttempt;
+use FreeDSx\Ldap\Server\PasswordPolicy\Bind\BindFailureRecorder;
 use FreeDSx\Ldap\Server\PasswordModify\PasswordModifyService;
 use FreeDSx\Ldap\Server\PasswordModify\PasswordModifyTargetResolver;
 use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\PasswordChangeConstraintChain;
+use FreeDSx\Ldap\Server\PasswordPolicy\Decision\RecordedOutcome;
+use FreeDSx\Ldap\Server\PasswordPolicy\Guard\BindStrategy\PasswordPolicyBindStrategyInterface;
+use FreeDSx\Ldap\Server\PasswordPolicy\Guard\OldPasswordGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\Guard\PasswordPolicyChangeGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordChangeRecorder;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicyContext;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicyResolver;
+use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordChangeRules;
+use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordLockoutRules;
 use FreeDSx\Ldap\Server\NamingContext\NamingContextRegistry;
 use FreeDSx\Ldap\Server\Token\BindToken;
 use FreeDSx\Ldap\Server\Token\ManagerToken;
+use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\FreeDSx\Ldap\Server\Backend\Auth\CountingPasswordStorageService;
 use Tests\Support\FreeDSx\Ldap\Server\Configuration\TestServerOptions;
+use Tests\Support\FreeDSx\Ldap\Server\System\Clock\RecordingSleeper;
 use Tests\Support\FreeDSx\Ldap\ServerContainerTrait;
 
 use function str_repeat;
@@ -83,8 +95,11 @@ final class PasswordModifyServiceTest extends TestCase
 
     private PasswordModifyService $subject;
 
+    private int $recordedFailures = 0;
+
     protected function setUp(): void
     {
+        $this->recordedFailures = 0;
         $this->backend = $this->createMock(ReadBackendInterface::class);
         $this->resolver = $this->createMock(BindNameResolverInterface::class);
         $this->accessControl = $this->createMock(AccessControlInterface::class);
@@ -955,12 +970,188 @@ final class PasswordModifyServiceTest extends TestCase
         );
     }
 
-    private function subjectUnderPolicy(): PasswordModifyService
+    public function test_allow_user_change_false_refuses_wrong_old_password_without_recording_failure(): void
     {
-        $passwordStorage = $this->fromContainer(
+        $this->backend
+            ->method('get')
+            ->willReturn($this->userEntryWithUuid());
+        $strategy = $this->createMock(PasswordPolicyBindStrategyInterface::class);
+        $strategy->expects(self::never())
+            ->method('record');
+
+        try {
+            $this->subjectUnderPolicy(
+                new PasswordPolicy(
+                    change: new PasswordChangeRules(allowUserChange: false),
+                    lockout: new PasswordLockoutRules(
+                        enabled: true,
+                        maxFailure: 3,
+                    ),
+                ),
+                $strategy,
+            )->change(
+                new PasswordModifyRequest(
+                    null,
+                    'wrong-old',
+                    'a-fresh-password',
+                ),
+                $this->userToken,
+                new ControlBag(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                $e->getCode(),
+            );
+        }
+
+        self::assertSame(
+            PwdPolicyError::PASSWORD_MOD_NOT_ALLOWED,
+            $this->context->getOutcome()?->errorCode,
+        );
+    }
+
+    public function test_old_password_is_verified_only_once_under_safe_modify(): void
+    {
+        $passwordStorage = new CountingPasswordStorageService(PasswordStorage::ssha());
+        $this->backend
+            ->method('get')
+            ->willReturn(new Entry(
+                new Dn(self::USER_DN),
+                new Attribute(
+                    'userPassword',
+                    $passwordStorage->encode('12345'),
+                ),
+                new Attribute(
+                    'entryUUID',
+                    '11111111-1111-4111-8111-111111111111',
+                ),
+            ));
+
+        $this->subjectUnderPolicy(
+            new PasswordPolicy(change: new PasswordChangeRules(safeModify: true)),
+            $this->recordingStrategy(),
+            $passwordStorage,
+        )->change(
+            new PasswordModifyRequest(
+                null,
+                '12345',
+                'a-fresh-password',
+            ),
+            $this->userToken,
+            new ControlBag(),
+        );
+
+        self::assertSame(
+            1,
+            $passwordStorage->verifications(),
+        );
+    }
+
+    public function test_wrong_old_password_records_a_failure_under_lockout_policy(): void
+    {
+        $this->backend
+            ->method('get')
+            ->willReturn($this->userEntryWithUuid());
+        $strategy = $this->recordingStrategy();
+
+        try {
+            $this->subjectUnderPolicy(
+                new PasswordPolicy(lockout: new PasswordLockoutRules(
+                    enabled: true,
+                    maxFailure: 3,
+                )),
+                $strategy,
+            )->change(
+                new PasswordModifyRequest(
+                    null,
+                    'wrong-old',
+                    'a-fresh-password',
+                ),
+                $this->userToken,
+                new ControlBag(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::INVALID_CREDENTIALS,
+                $e->getCode(),
+            );
+        }
+
+        self::assertSame(
+            1,
+            $this->recordedFailures,
+        );
+    }
+
+    public function test_locked_account_refuses_old_password_verification(): void
+    {
+        $this->backend
+            ->method('get')
+            ->willReturn(new Entry(
+                new Dn(self::USER_DN),
+                new Attribute(
+                    'userPassword',
+                    '12345',
+                ),
+                new Attribute(
+                    'entryUUID',
+                    '11111111-1111-4111-8111-111111111111',
+                ),
+                new Attribute(
+                    PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME,
+                    PasswordPolicyOid::PERMANENT_LOCK_SENTINEL,
+                ),
+            ));
+        $this->writeHandler
+            ->expects(self::never())
+            ->method('handle');
+
+        $this->expectException(OperationException::class);
+        $this->expectExceptionCode(ResultCode::INVALID_CREDENTIALS);
+
+        $this->subjectUnderPolicy(
+            new PasswordPolicy(lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 3,
+            )),
+            $this->recordingStrategy(),
+        )->change(
+            new PasswordModifyRequest(
+                null,
+                '12345',
+                'a-fresh-password',
+            ),
+            $this->userToken,
+            new ControlBag(),
+        );
+    }
+
+    private function subjectUnderPolicy(
+        ?PasswordPolicy $policy = null,
+        ?PasswordPolicyBindStrategyInterface $strategy = null,
+        ?PasswordStorageService $passwordStorage = null,
+    ): PasswordModifyService {
+        $passwordStorage ??= $this->fromContainer(
             PasswordStorageService::class,
             options: TestServerOptions::cheaplyHashed(),
         );
+        $eventLogger = new EventLogger(
+            null,
+            EventLogPolicy::all(),
+        );
+        $oldPasswordGuard = $strategy === null
+            ? null
+            : new OldPasswordGuard(
+                $this->fromContainer(BindFailureRecorder::class),
+                $strategy,
+                $this->context,
+                $eventLogger,
+                new AccountChangeReporter($eventLogger),
+                new RecordingSleeper(),
+            );
 
         return new PasswordModifyService(
             targetResolver: new PasswordModifyTargetResolver(
@@ -978,17 +1169,59 @@ final class PasswordModifyServiceTest extends TestCase
                 new PasswordPolicyResolver(
                     $this->backend,
                     null,
-                    new PasswordPolicy(),
+                    $policy ?? new PasswordPolicy(),
                 ),
                 $this->context,
-                new EventLogger(
-                    null,
-                    EventLogPolicy::all(),
-                ),
+                $eventLogger,
                 $passwordStorage,
+                $oldPasswordGuard,
             ),
             passwordPolicyContext: $this->context,
         );
+    }
+
+    private function userEntryWithUuid(): Entry
+    {
+        return new Entry(
+            new Dn(self::USER_DN),
+            new Attribute(
+                'userPassword',
+                '12345',
+            ),
+            new Attribute(
+                'entryUUID',
+                '11111111-1111-4111-8111-111111111111',
+            ),
+        );
+    }
+
+    private function recordingStrategy(): PasswordPolicyBindStrategyInterface&MockObject
+    {
+        $accountStates = $this->fromContainer(AccountStateEvaluator::class);
+        $strategy = $this->createMock(PasswordPolicyBindStrategyInterface::class);
+        $strategy->method('accountState')->willReturnCallback(
+            fn(PasswordBindAttempt $attempt): AccountState => $accountStates->stateOf(
+                $attempt->state,
+                $attempt->policy,
+            ),
+        );
+        $strategy->method('record')->willReturnCallback(
+            function (
+                PasswordBindAttempt $attempt,
+                callable $decide,
+            ): RecordedOutcome {
+                $this->recordedFailures++;
+                $recorded = $decide($attempt->state);
+
+                if (!$recorded instanceof RecordedOutcome) {
+                    throw new LogicException('The decide callback must return a RecordedOutcome.');
+                }
+
+                return $recorded;
+            },
+        );
+
+        return $strategy;
     }
 
     /**

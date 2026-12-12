@@ -106,6 +106,7 @@ use FreeDSx\Ldap\Server\PasswordPolicy\Replica\ForwardedStateMerger;
 use FreeDSx\Ldap\Server\PasswordPolicy\Replica\ReplicaPasswordStateStoreInterface;
 use FreeDSx\Ldap\Server\Paging\PagingSessions;
 use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\PasswordChangeConstraintChain;
+use FreeDSx\Ldap\Server\PasswordPolicy\Guard\OldPasswordGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\Guard\PasswordPolicyBindGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\Guard\PasswordPolicyChangeGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordChangeRecorder;
@@ -144,6 +145,7 @@ class DirectoryConnectionContainerProvider implements ContainerProviderInterface
             ),
             BindOutcomeReporter::class => $this->makeBindOutcomeReporter(...),
             PasswordPolicyBindGuard::class => $this->makePasswordPolicyBindGuard(...),
+            OldPasswordGuard::class => $this->makeOldPasswordGuard(...),
             PasswordPolicyChangeGuard::class => $this->makePasswordPolicyChangeGuard(...),
             AccountLockWriteHandler::class => $this->makeAccountLockWriteHandler(...),
             PasswordPolicyWriteHandler::class => $this->makePasswordPolicyWriteHandler(...),
@@ -264,6 +266,19 @@ class DirectoryConnectionContainerProvider implements ContainerProviderInterface
         );
     }
 
+    private function makeOldPasswordGuard(Container $container): OldPasswordGuard
+    {
+        return new OldPasswordGuard(
+            $container->get(BindFailureRecorder::class),
+            $container->get(PasswordPolicyBindStrategyInterface::class),
+            $container->get(PasswordPolicyContext::class),
+            $container->get(EventLogger::class),
+            $container->get(AccountChangeReporter::class),
+            $container->get(SleeperInterface::class),
+            $container->get(ServerOptions::class)->getPasswordConfig()->isReportAccountLock(),
+        );
+    }
+
     private function makePasswordPolicyChangeGuard(Container $container): PasswordPolicyChangeGuard
     {
         return new PasswordPolicyChangeGuard(
@@ -273,6 +288,7 @@ class DirectoryConnectionContainerProvider implements ContainerProviderInterface
             $container->get(PasswordPolicyContext::class),
             $container->get(EventLogger::class),
             $container->get(PasswordStorageService::class),
+            $container->get(OldPasswordGuard::class),
         );
     }
 

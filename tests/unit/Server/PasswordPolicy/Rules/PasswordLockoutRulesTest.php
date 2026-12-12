@@ -15,6 +15,7 @@ namespace Tests\Unit\FreeDSx\Ldap\Server\PasswordPolicy\Rules;
 
 use DateTimeImmutable;
 use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordLockoutRules;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class PasswordLockoutRulesTest extends TestCase
@@ -51,5 +52,62 @@ final class PasswordLockoutRulesTest extends TestCase
             new DateTimeImmutable(self::LOCKED_AT),
             new DateTimeImmutable('2026-05-20T11:59:00Z'),
         ));
+    }
+
+    /**
+     * @return array<string, array{PasswordLockoutRules, bool}>
+     */
+    public static function actsOnFailuresProvider(): array
+    {
+        return [
+            'defaults' => [new PasswordLockoutRules(), false],
+            'lockout enabled with positive max failure' => [
+                new PasswordLockoutRules(
+                    enabled: true,
+                    maxFailure: 3,
+                ),
+                true,
+            ],
+            'lockout enabled with zero max failure' => [
+                new PasswordLockoutRules(
+                    enabled: true,
+                    maxFailure: 0,
+                ),
+                false,
+            ],
+            'lockout disabled with positive max failure' => [
+                new PasswordLockoutRules(
+                    enabled: false,
+                    maxFailure: 3,
+                ),
+                false,
+            ],
+            'delay enabled without lockout' => [
+                new PasswordLockoutRules(
+                    enabled: false,
+                    minDelay: 2,
+                    maxDelay: 8,
+                ),
+                true,
+            ],
+            'min delay set without max delay' => [
+                new PasswordLockoutRules(
+                    minDelay: 2,
+                    maxDelay: 0,
+                ),
+                false,
+            ],
+        ];
+    }
+
+    #[DataProvider('actsOnFailuresProvider')]
+    public function test_actsOnFailures_reflects_whether_lockout_or_delay_is_active(
+        PasswordLockoutRules $rules,
+        bool $expected,
+    ): void {
+        self::assertSame(
+            $expected,
+            $rules->actsOnFailures(),
+        );
     }
 }

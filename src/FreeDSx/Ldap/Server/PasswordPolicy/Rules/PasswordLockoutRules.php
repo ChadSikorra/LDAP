@@ -53,4 +53,13 @@ final readonly class PasswordLockoutRules
 
         return ($at->getTimestamp() - $lockedAt->getTimestamp()) < $this->duration;
     }
+
+    /**
+     * Whether the policy either locks out after repeated failures or delays failed responses.
+     */
+    public function actsOnFailures(): bool
+    {
+        return ($this->enabled === true && ($this->maxFailure ?? 0) > 0)
+            || (($this->minDelay ?? 0) > 0 && ($this->maxDelay ?? 0) > 0);
+    }
 }
