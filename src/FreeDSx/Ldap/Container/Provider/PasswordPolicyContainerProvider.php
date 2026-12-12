@@ -93,13 +93,15 @@ final class PasswordPolicyContainerProvider implements ContainerProviderInterfac
         $clock = $container->get(ClockInterface::class);
 
         // The first check to refuse decides the error a client sees.
-        return new PasswordChangeConstraintChain([
-            new AllowUserChangeConstraint(),
-            new SafeModifyConstraint(),
-            new MinAgeConstraint($clock),
-            new QualityConstraint($options->getPasswordConfig()->getQualityChecker()),
-            new HistoryConstraint($container->get(PasswordStorageService::class)),
-        ]);
+        return PasswordChangeConstraintChain::staged(
+            authorization: [new AllowUserChangeConstraint()],
+            safeModify: [new SafeModifyConstraint()],
+            operation: [new MinAgeConstraint($clock)],
+            value: [
+                new QualityConstraint($options->getPasswordConfig()->getQualityChecker()),
+                new HistoryConstraint($container->get(PasswordStorageService::class)),
+            ],
+        );
     }
 
     private function makePasswordChangeRecorder(Container $container): PasswordChangeRecorder

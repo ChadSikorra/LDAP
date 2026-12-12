@@ -17,6 +17,7 @@ use FreeDSx\Ldap\Entry\Entry;
 use FreeDSx\Ldap\Schema\Matching\EqualityComparatorResolver;
 use FreeDSx\Ldap\Server\Backend\Write\Command\MoveCommand;
 use FreeDSx\Ldap\Server\Backend\Write\Command\UpdateCommand;
+use FreeDSx\Ldap\Server\Backend\Write\PasswordDeleteCapture;
 use FreeDSx\Ldap\Server\Backend\Write\WriteRequestInterface;
 use LogicException;
 
@@ -42,11 +43,13 @@ final readonly class WriteEntryOperationHandler
     public function apply(
         Entry $entry,
         WriteRequestInterface $command,
+        ?PasswordDeleteCapture $passwordDeleteCapture = null,
     ): Entry {
         return match (true) {
             $command instanceof UpdateCommand => $this->update->execute(
                 $entry,
                 $command,
+                $passwordDeleteCapture,
             ),
             // A move alters the entry it is given before building the moved one.
             $command instanceof MoveCommand => $this->move->execute(

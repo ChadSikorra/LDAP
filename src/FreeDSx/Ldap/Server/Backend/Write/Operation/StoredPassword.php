@@ -44,19 +44,32 @@ readonly class StoredPassword
     }
 
     /**
+     * The userPassword values an entry holds, grouped by canonical attribute description.
+     *
+     * @return array<string, list<string>>
+     */
+    public function valuesByDescription(Entry $entry): array
+    {
+        return StoredPasswordGuard::valuesByDescription($entry);
+    }
+
+    /**
      * The modify with each userPassword value a self delete supplies in cleartext naming the stored value it verifies.
      *
      * @param list<string> $heldBefore The values the entry held before the write.
+     * @param ?array<string, list<string>> $heldByDescription Stored values grouped by canonical attribute description.
      */
     public function resolveDeletes(
         UpdateCommand $command,
         array $heldBefore,
         WriteContext $context,
+        ?array $heldByDescription = null,
     ): UpdateCommand {
         return $this->deletes->resolve(
             $command,
             $heldBefore,
             $context,
+            $heldByDescription,
         );
     }
 

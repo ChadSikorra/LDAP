@@ -59,10 +59,12 @@ readonly class EntryMutation
             $command,
             $passwordsBefore,
             $context,
+            $this->password->valuesByDescription($entry),
         );
         $updated = $this->entryHandler->apply(
             $entry,
             $resolved,
+            $context->passwordDeleteCapture(),
         );
         $this->password->prepareForStorage(
             $updated,

@@ -42,6 +42,7 @@ use FreeDSx\Ldap\Server\PasswordPolicy\Decision\OperationalChanges;
 use FreeDSx\Ldap\Server\PasswordPolicy\Decision\PasswordChangeDecision;
 use FreeDSx\Ldap\Server\PasswordPolicy\Decision\PasswordPolicyOutcome;
 use FreeDSx\Ldap\Server\PasswordPolicy\Guard\PasswordPolicyChangeGuard;
+use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicyContext;
 use FreeDSx\Ldap\Server\Token\AuthenticatedTokenInterface;
 use SensitiveParameter;
@@ -120,11 +121,12 @@ final readonly class PasswordModifyService
         // The scheme the target's policy selects, falling back to the server default.
         $service = $this->selector->serviceFor($entry);
 
-        $this->verifyOldPassword(
+        $resolvedPolicy = $this->verifyOldPassword(
             $request,
             $entry,
             $isSelf,
             $service,
+            $token,
         );
 
         $newPassword = $request->getNewPassword();
@@ -146,6 +148,9 @@ final readonly class PasswordModifyService
             oldPassword: $request->getOldPassword(),
             isSelf: $isSelf,
             passwordIsCleartext: true,
+            actor: $token,
+            oldPasswordVerified: $request->getOldPassword() !== null,
+            policy: $resolvedPolicy,
         )) ?? PasswordChangeDecision::none();
 
         $this->applyPasswordChange(
@@ -233,11 +238,12 @@ final readonly class PasswordModifyService
         Entry $entry,
         bool $isSelf,
         PasswordStorageService $service,
-    ): void {
+        AuthenticatedTokenInterface $token,
+    ): ?PasswordPolicy {
         $oldPassword = $request->getOldPassword();
 
         if ($oldPassword === null) {
-            return;
+            return null;
         }
 
         if (!$isSelf) {
@@ -247,9 +253,24 @@ final readonly class PasswordModifyService
             );
         }
 
+        if ($this->changeGuard !== null) {
+            return $this->changeGuard->verifyOldPassword(
+                $entry,
+                $oldPassword,
+                $service,
+                $token,
+            );
+        }
+
         foreach ($entry->get('userPassword')?->getValues() ?? [] as $stored) {
-            if ($service->verify($oldPassword, $stored, $entry->getDn())) {
-                return;
+            $verified = $service->verify(
+                $oldPassword,
+                $stored,
+                $entry->getDn(),
+            );
+
+            if ($verified) {
+                return null;
             }
         }
 

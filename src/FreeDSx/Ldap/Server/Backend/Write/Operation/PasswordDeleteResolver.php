@@ -20,9 +20,11 @@ use FreeDSx\Ldap\Schema\Definition\AttributeTypeOid;
 use FreeDSx\Ldap\Server\AccessControl\Subject\MatchesBoundIdentity;
 use FreeDSx\Ldap\Server\Backend\Auth\PasswordStorageService;
 use FreeDSx\Ldap\Server\Backend\Write\Command\UpdateCommand;
+use FreeDSx\Ldap\Server\Backend\Write\PasswordDeleteCapture;
 use FreeDSx\Ldap\Server\Backend\Write\WriteContext;
 use SensitiveParameter;
 
+use function array_diff;
 use function array_filter;
 use function array_push;
 use function array_replace;
@@ -46,24 +48,43 @@ readonly class PasswordDeleteResolver
 
     /**
      * @param list<string> $stored The userPassword values the entry holds before the modify.
+     * @param ?array<string, list<string>> $storedByKey Stored values grouped by canonical attribute description.
      */
     public function resolve(
         UpdateCommand $command,
         array $stored,
         WriteContext $context,
+        ?array $storedByKey = null,
     ): UpdateCommand {
+        $capture = $context->passwordDeleteCapture();
+        $capture?->reset();
+        $byKey = $storedByKey ?? ($stored === [] ? [] : ['userpassword' => $stored]);
+
+        $isSelf = $this->isBoundIdentity(
+            $context->getToken(),
+            $command->dn,
+        );
+
         // Another identity keeps the exact match, leaving its deletes no way to test guesses against the stored values.
-        if ($stored === [] || !$this->isBoundIdentity($context->getToken(), $command->dn)) {
+        if ($byKey === [] || !$isSelf) {
             return $command;
         }
 
-        $deletes = $this->leadingDeletes($command);
-        $matches = $this->matchesFor(
-            $this->valuesOf($deletes),
-            $stored,
-            $command->dn,
+        [$resolvedChanges, $remainingByKey] = $this->resolveLeadingDeletes(
+            $command,
+            $byKey,
+            $capture,
         );
-        if ($matches === null || $matches === []) {
+
+        if ($capture !== null) {
+            $this->detectNonLeadingDeleteFailure(
+                $command,
+                $remainingByKey,
+                $capture,
+            );
+        }
+
+        if ($resolvedChanges === []) {
             return $command;
         }
 
@@ -71,36 +92,242 @@ readonly class PasswordDeleteResolver
             $command->dn,
             array_replace(
                 $command->changes,
-                $this->resolvedChanges(
-                    $deletes,
-                    $matches,
-                ),
+                $resolvedChanges,
             ),
             $command->systemChanges,
         );
     }
 
     /**
-     * The userPassword deletes ahead of any value the modify sets, the only ones still naming what the entry stores.
+     * Resolves leading userPassword deletes per strict attribute description, tracking remaining stored values.
      *
-     * @return array<array-key, Change>
+     * @param array<string, list<string>> $storedByKey
+     * @return array{array<array-key, Change>, array<string, list<string>>}
      */
-    private function leadingDeletes(UpdateCommand $command): array
+    private function resolveLeadingDeletes(
+        UpdateCommand $command,
+        array $storedByKey,
+        ?PasswordDeleteCapture $capture,
+    ): array {
+        $remainingByKey = $storedByKey;
+        $resolved = [];
+
+        foreach ($this->leadingDeletesByKey($command) as $strictKey => $deletes) {
+            $held = $storedByKey[$strictKey] ?? [];
+
+            if ($held === []) {
+                continue;
+            }
+
+            $matches = $this->matchesFor(
+                $this->valuesOf($deletes),
+                $held,
+                $command->dn,
+            );
+
+            if ($matches === null) {
+                $this->markChangesFailed(
+                    $deletes,
+                    $capture,
+                );
+
+                continue;
+            }
+
+            if ($matches === []) {
+                continue;
+            }
+
+            $resolved = array_replace(
+                $resolved,
+                $this->resolvedChanges(
+                    $deletes,
+                    $matches,
+                ),
+            );
+            $remainingByKey[$strictKey] = $this->remainingAfter(
+                $held,
+                $matches,
+            );
+        }
+
+        return [$resolved, $remainingByKey];
+    }
+
+    /**
+     * The userPassword deletes ahead of any value the modify sets on the same attribute description.
+     *
+     * @return array<string, array<array-key, Change>>
+     */
+    private function leadingDeletesByKey(UpdateCommand $command): array
     {
         $password = new Attribute(AttributeTypeOid::NAME_USER_PASSWORD);
+        $modified = [];
         $deletes = [];
 
         foreach ($command->changes as $key => $change) {
-            if (!$change->getAttribute()->equals($password)) {
+            $attribute = $change->getAttribute();
+
+            if (!$attribute->equals($password)) {
                 continue;
             }
-            if ($change->getType() !== Change::TYPE_DELETE) {
-                break;
+
+            $strictKey = StoredPasswordGuard::strictKey($attribute);
+
+            if ($change->getType() !== Change::TYPE_DELETE || $attribute->getValues() === []) {
+                $modified[$strictKey] = true;
+
+                continue;
             }
-            $deletes[$key] = $change;
+
+            if (isset($modified[$strictKey])) {
+                continue;
+            }
+
+            $deletes[$strictKey][$key] = $change;
         }
 
         return $deletes;
+    }
+
+    /**
+     * @param list<string> $held
+     * @param array<string, list<string>> $matches
+     * @return list<string>
+     */
+    private function remainingAfter(
+        array $held,
+        array $matches,
+    ): array {
+        $removed = [];
+
+        foreach ($matches as $named) {
+            array_push(
+                $removed,
+                ...$named,
+            );
+        }
+
+        return array_values(array_diff(
+            $held,
+            $removed,
+        ));
+    }
+
+    /**
+     * Marks failure when a delete after an add tests a value not added by this modify and not held in storage.
+     *
+     * @param array<string, list<string>> $remainingByKey
+     */
+    private function detectNonLeadingDeleteFailure(
+        UpdateCommand $command,
+        array $remainingByKey,
+        PasswordDeleteCapture $capture,
+    ): void {
+        $password = new Attribute(AttributeTypeOid::NAME_USER_PASSWORD);
+        $wiped = [];
+        $added = [];
+
+        foreach ($command->changes as $key => $change) {
+            $attribute = $change->getAttribute();
+
+            if (!$attribute->equals($password)) {
+                continue;
+            }
+
+            $strictKey = StoredPasswordGuard::strictKey($attribute);
+            $values = array_values($attribute->getValues());
+
+            if ($change->getType() === Change::TYPE_ADD) {
+                if ($values === []) {
+                    return;
+                }
+
+                $added[$strictKey] = [
+                    ...($added[$strictKey] ?? []),
+                    ...$values,
+                ];
+
+                continue;
+            }
+
+            $wipes = $change->getType() === Change::TYPE_REPLACE
+                || ($change->getType() === Change::TYPE_DELETE && $values === []);
+
+            if ($wipes) {
+                $wiped[$strictKey] = true;
+
+                continue;
+            }
+
+            $remaining = $remainingByKey[$strictKey] ?? [];
+
+            if ($remaining === [] || isset($wiped[$strictKey]) || !isset($added[$strictKey])) {
+                continue;
+            }
+
+            $hasUnknown = $this->hasUnknownDeleteValue(
+                $values,
+                $added[$strictKey],
+                $remaining,
+            );
+
+            if ($hasUnknown) {
+                $capture->markFailed($key);
+
+                continue;
+            }
+
+            $remainingByKey[$strictKey] = array_values(array_diff(
+                $remaining,
+                $values,
+            ));
+        }
+    }
+
+    /**
+     * @param array<array-key, Change> $deletes
+     */
+    private function markChangesFailed(
+        array $deletes,
+        ?PasswordDeleteCapture $capture,
+    ): void {
+        if ($capture === null) {
+            return;
+        }
+
+        foreach ($deletes as $key => $_) {
+            $capture->markFailed($key);
+        }
+    }
+
+    /**
+     * @param list<string> $values
+     * @param list<string> $added
+     * @param list<string> $stored
+     */
+    private function hasUnknownDeleteValue(
+        array $values,
+        array $added,
+        array $stored,
+    ): bool {
+        foreach ($values as $value) {
+            $known = in_array(
+                $value,
+                $added,
+                true,
+            ) || in_array(
+                $value,
+                $stored,
+                true,
+            );
+
+            if (!$known) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -149,9 +376,11 @@ readonly class PasswordDeleteResolver
                 $stored,
                 $owner,
             );
+
             if ($named === []) {
                 return null;
             }
+
             $matches[$value] = $named;
         }
 

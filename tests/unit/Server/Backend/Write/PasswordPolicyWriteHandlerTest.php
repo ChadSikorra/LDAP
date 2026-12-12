@@ -35,7 +35,12 @@ use FreeDSx\Ldap\Server\Backend\Write\WriteOperationDispatcher;
 use FreeDSx\Ldap\Server\Backend\Write\WriteRequestInterface;
 use FreeDSx\Ldap\Server\Logging\EventLogger;
 use FreeDSx\Ldap\Server\Logging\EventLogPolicy;
+use FreeDSx\Ldap\Server\PasswordPolicy\Account\AccountChangeReporter;
+use FreeDSx\Ldap\Server\PasswordPolicy\Account\AccountStateEvaluator;
+use FreeDSx\Ldap\Server\PasswordPolicy\Bind\BindFailureRecorder;
 use FreeDSx\Ldap\Server\PasswordPolicy\Constraint\PasswordChangeConstraintChain;
+use FreeDSx\Ldap\Server\PasswordPolicy\Guard\BindStrategy\EntryBindStrategy;
+use FreeDSx\Ldap\Server\PasswordPolicy\Guard\OldPasswordGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\Guard\PasswordPolicyChangeGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\HistoryEntry;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordChangeRecorder;
@@ -43,11 +48,13 @@ use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicyContext;
 use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicyResolver;
 use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordChangeRules;
+use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordLockoutRules;
 use FreeDSx\Ldap\Server\PasswordPolicy\Rules\PasswordQualityRules;
 use FreeDSx\Ldap\Server\Token\BindToken;
 use FreeDSx\Ldap\ServerOptions;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\FreeDSx\Ldap\Server\Configuration\TestServerOptions;
+use Tests\Support\FreeDSx\Ldap\Server\System\Clock\RecordingSleeper;
 use Tests\Support\FreeDSx\Ldap\ServerContainerTrait;
 use Tests\Support\FreeDSx\Ldap\Clock\FrozenClock;
 use Tests\Support\FreeDSx\Ldap\Storage\EntryFixture;
@@ -447,8 +454,503 @@ final class PasswordPolicyWriteHandlerTest extends TestCase
         self::assertNotNull($entry->get(PasswordPolicyOid::NAME_PWD_CHANGED_TIME));
     }
 
+    public function test_wrong_self_password_delete_records_failure_and_locks_out(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(lockout: new PasswordLockoutRules(
+            enabled: true,
+            maxFailure: 2,
+        )));
+
+        $first = $this->deletePasswordCode(
+            $handler,
+            'guess-1',
+        );
+        $second = $this->deletePasswordCode(
+            $handler,
+            'guess-2',
+        );
+
+        $entry = $this->backend->get(new Dn(self::USER_DN));
+        self::assertSame(
+            [
+                ResultCode::NO_SUCH_ATTRIBUTE,
+                ResultCode::NO_SUCH_ATTRIBUTE,
+            ],
+            [$first, $second],
+        );
+        self::assertCount(
+            2,
+            $entry?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME)?->getValues() ?? [],
+        );
+        self::assertNotNull($entry?->get(PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME));
+    }
+
+    public function test_self_password_delete_on_locked_account_is_refused_as_invalid_credentials(): void
+    {
+        $handler = $this->handler(
+            new PasswordPolicy(lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            )),
+            [PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME => '20260520115900Z'],
+        );
+
+        $this->expectException(OperationException::class);
+        $this->expectExceptionCode(ResultCode::INVALID_CREDENTIALS);
+
+        $handler->handle(
+            new UpdateCommand(
+                new Dn(self::USER_DN),
+                [Change::delete(
+                    'userPassword',
+                    'original-pass',
+                )],
+            ),
+            $this->writeContext(),
+        );
+    }
+
+    public function test_wrong_self_delete_with_add_records_failure_without_safe_modify(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(lockout: new PasswordLockoutRules(
+            enabled: true,
+            maxFailure: 2,
+        )));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [
+                        Change::delete(
+                            'userPassword',
+                            'wrong-pass',
+                        ),
+                        Change::add(
+                            'userPassword',
+                            'a-fresh-password',
+                        ),
+                    ],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::NO_SUCH_ATTRIBUTE,
+                $e->getCode(),
+            );
+        }
+
+        $entry = $this->backend->get(new Dn(self::USER_DN));
+        self::assertCount(
+            1,
+            $entry?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME)?->getValues() ?? [],
+        );
+    }
+
+    public function test_self_password_delete_respects_allow_user_change_false(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(
+            change: new PasswordChangeRules(allowUserChange: false),
+            lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            ),
+        ));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [Change::delete(
+                        'userPassword',
+                        'wrong-pass',
+                    )],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                $e->getCode(),
+            );
+        }
+
+        self::assertSame(
+            PwdPolicyError::PASSWORD_MOD_NOT_ALLOWED,
+            $this->context->getOutcome()?->errorCode,
+        );
+        self::assertNull(
+            $this->backend->get(new Dn(self::USER_DN))?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME),
+        );
+    }
+
+    public function test_empty_self_password_delete_does_not_trigger_lock_refusal(): void
+    {
+        $handler = $this->handler(
+            new PasswordPolicy(lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            )),
+            [PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME => '20260520115900Z'],
+        );
+
+        $handler->handle(
+            new UpdateCommand(
+                new Dn(self::USER_DN),
+                [Change::delete('userPassword')],
+            ),
+            $this->writeContext(),
+        );
+
+        self::assertNull(
+            $this->backend->get(new Dn(self::USER_DN))?->get('userPassword'),
+        );
+    }
+
+    public function test_non_leading_password_delete_with_add_is_refused_when_locked(): void
+    {
+        $handler = $this->handler(
+            new PasswordPolicy(lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            )),
+            [PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME => '20260520115900Z'],
+        );
+
+        $this->expectException(OperationException::class);
+        $this->expectExceptionCode(ResultCode::INVALID_CREDENTIALS);
+
+        $handler->handle(
+            new UpdateCommand(
+                new Dn(self::USER_DN),
+                [
+                    Change::add(
+                        'userPassword',
+                        'a-fresh-password',
+                    ),
+                    Change::delete(
+                        'userPassword',
+                        'original-pass',
+                    ),
+                ],
+            ),
+            $this->writeContext(),
+        );
+    }
+
+    public function test_empty_option_replace_before_password_delete_still_enforces_lockout(): void
+    {
+        $handler = $this->handler(
+            new PasswordPolicy(lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            )),
+            [PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME => '20260520115900Z'],
+        );
+
+        $this->expectException(OperationException::class);
+        $this->expectExceptionCode(ResultCode::INVALID_CREDENTIALS);
+
+        $handler->handle(
+            new UpdateCommand(
+                new Dn(self::USER_DN),
+                [
+                    Change::replace('userPassword;binary'),
+                    Change::delete(
+                        'userPassword',
+                        'original-pass',
+                    ),
+                ],
+            ),
+            $this->writeContext(),
+        );
+    }
+
+    public function test_non_leading_password_delete_failure_records_failure_on_unlocked_account(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(lockout: new PasswordLockoutRules(
+            enabled: true,
+            maxFailure: 2,
+        )));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [
+                        Change::add(
+                            'userPassword',
+                            'a-fresh-password',
+                        ),
+                        Change::delete(
+                            'userPassword',
+                            '{CLEAR}wrong-pass',
+                        ),
+                    ],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::NO_SUCH_ATTRIBUTE,
+                $e->getCode(),
+            );
+        }
+
+        $entry = $this->backend->get(new Dn(self::USER_DN));
+        self::assertCount(
+            1,
+            $entry?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME)?->getValues() ?? [],
+        );
+    }
+
+    public function test_multi_value_leading_delete_rejects_second_wrong_value_under_safe_modify(): void
+    {
+        $options = TestServerOptions::cheaplyHashed();
+        $options->getPasswordConfig()->setMaxPasswordValues(2);
+        $handler = $this->handler(
+            new PasswordPolicy(
+                quality: new PasswordQualityRules(inHistory: 5),
+                change: new PasswordChangeRules(safeModify: true),
+                lockout: new PasswordLockoutRules(
+                    enabled: true,
+                    maxFailure: 3,
+                ),
+            ),
+            ['userPassword' => ['first-pass', 'second-pass']],
+            options: $options,
+        );
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [
+                        Change::delete(
+                            'userPassword',
+                            'first-pass',
+                            'wrong-second',
+                        ),
+                        Change::add(
+                            'userPassword',
+                            'first-pass',
+                        ),
+                    ],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::INVALID_CREDENTIALS,
+                $e->getCode(),
+            );
+        }
+
+        $entry = $this->backend->get(new Dn(self::USER_DN));
+        self::assertCount(
+            1,
+            $entry?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME)?->getValues() ?? [],
+        );
+    }
+
+    public function test_failing_companion_change_before_password_delete_records_no_failure(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(lockout: new PasswordLockoutRules(
+            enabled: true,
+            maxFailure: 2,
+        )));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [
+                        Change::delete(
+                            'cn',
+                            'user',
+                        ),
+                        Change::delete(
+                            'userPassword',
+                            'wrong-pass',
+                        ),
+                    ],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::NOT_ALLOWED_ON_RDN,
+                $e->getCode(),
+            );
+        }
+
+        self::assertNull(
+            $this->backend->get(new Dn(self::USER_DN))?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME),
+        );
+    }
+
+    public function test_delete_on_absent_password_option_records_no_failure(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(lockout: new PasswordLockoutRules(
+            enabled: true,
+            maxFailure: 2,
+        )));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [Change::delete(
+                        'userPassword;binary',
+                        'wrong-pass',
+                    )],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::NO_SUCH_ATTRIBUTE,
+                $e->getCode(),
+            );
+        }
+
+        self::assertNull(
+            $this->backend->get(new Dn(self::USER_DN))?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME),
+        );
+    }
+
+    public function test_safe_modify_rejects_delete_on_absent_password_option_as_missing_old_password(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(
+            change: new PasswordChangeRules(safeModify: true),
+            lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            ),
+        ));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [
+                        Change::delete(
+                            'userPassword;binary',
+                            'original-pass',
+                        ),
+                        Change::add(
+                            'userPassword',
+                            'a-fresh-password',
+                        ),
+                    ],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::INSUFFICIENT_ACCESS_RIGHTS,
+                $e->getCode(),
+            );
+        }
+
+        self::assertSame(
+            PwdPolicyError::MUST_SUPPLY_OLD_PASSWORD,
+            $this->context->getOutcome()?->errorCode,
+        );
+        self::assertNull(
+            $this->backend->get(new Dn(self::USER_DN))?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME),
+        );
+    }
+
+    public function test_companion_no_such_attribute_before_password_delete_records_no_failure(): void
+    {
+        $handler = $this->handler(new PasswordPolicy(lockout: new PasswordLockoutRules(
+            enabled: true,
+            maxFailure: 2,
+        )));
+
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [
+                        Change::delete(
+                            'description',
+                            'missing',
+                        ),
+                        Change::delete(
+                            'userPassword',
+                            'wrong-pass',
+                        ),
+                    ],
+                ),
+                $this->writeContext(),
+            );
+            self::fail('Expected an OperationException.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::NO_SUCH_ATTRIBUTE,
+                $e->getCode(),
+            );
+        }
+
+        self::assertNull(
+            $this->backend->get(new Dn(self::USER_DN))?->get(PasswordPolicyOid::NAME_PWD_FAILURE_TIME),
+        );
+    }
+
+    public function test_post_wipe_password_delete_is_not_refused_on_locked_account(): void
+    {
+        $options = TestServerOptions::cheaplyHashed();
+        $options->getPasswordConfig()->setMaxPasswordValues(2);
+        $handler = $this->handler(
+            new PasswordPolicy(lockout: new PasswordLockoutRules(
+                enabled: true,
+                maxFailure: 2,
+            )),
+            [PasswordPolicyOid::NAME_PWD_ACCOUNT_LOCKED_TIME => '20260520115900Z'],
+            options: $options,
+        );
+
+        $handler->handle(
+            new UpdateCommand(
+                new Dn(self::USER_DN),
+                [
+                    Change::replace(
+                        'userPassword',
+                        'fresh-one',
+                        'fresh-two',
+                    ),
+                    Change::delete(
+                        'userPassword',
+                        'fresh-two',
+                    ),
+                ],
+            ),
+            $this->writeContext(),
+        );
+
+        $values = $this->backend->get(new Dn(self::USER_DN))?->get('userPassword')?->getValues() ?? [];
+        self::assertCount(
+            1,
+            $values,
+        );
+        self::assertTrue($this->passwordStorage->verify(
+            'fresh-one',
+            $values[0],
+        ));
+    }
+
     /**
-     * @param array<string, string> $userAttrs
+     * @param array<string, string|list<string>> $userAttrs
      * @param ?WriteHandlerInterface $writes Replaces the real pipeline when a test inspects what was dispatched.
      */
     private function handler(
@@ -469,19 +971,44 @@ final class PasswordPolicyWriteHandlerTest extends TestCase
                 ),
                 Entry::fromArray(
                     self::USER_DN,
-                    [
+                    $userAttrs + [
                         'objectClass' => ['inetOrgPerson'],
                         'cn' => ['user'],
                         'sn' => ['User'],
                         'userPassword' => ['original-pass'],
-                    ] + $userAttrs,
+                    ],
                 ),
             ),
             $options,
         );
         $this->backend = $container->get(StorageReadBackend::class);
         $this->passwordStorage = $container->get(PasswordStorageService::class);
-        $writes ??= $container->get(WriteOperationDispatcher::class);
+        $dispatcher = $container->get(WriteOperationDispatcher::class);
+        $writes ??= $dispatcher;
+        $eventLogger = new EventLogger(
+            null,
+            EventLogPolicy::all(),
+        );
+        $oldPasswordGuard = new OldPasswordGuard(
+            $this->fromContainer(
+                BindFailureRecorder::class,
+                [ClockInterface::class => $this->clock],
+                $options,
+            ),
+            new EntryBindStrategy(
+                $this->fromContainer(
+                    AccountStateEvaluator::class,
+                    [ClockInterface::class => $this->clock],
+                    $options,
+                ),
+                $dispatcher,
+                $eventLogger,
+            ),
+            $this->context,
+            $eventLogger,
+            new AccountChangeReporter($eventLogger),
+            new RecordingSleeper(),
+        );
 
         $guard = new PasswordPolicyChangeGuard(
             $this->fromContainer(
@@ -500,8 +1027,9 @@ final class PasswordPolicyWriteHandlerTest extends TestCase
                 $policy,
             ),
             $this->context,
-            new EventLogger(null, EventLogPolicy::all()),
+            $eventLogger,
             $container->get(PasswordStorageService::class),
+            $oldPasswordGuard,
         );
 
         return new PasswordPolicyWriteHandler(
@@ -510,6 +1038,28 @@ final class PasswordPolicyWriteHandlerTest extends TestCase
             $guard,
             $container->get(PasswordStorageService::class),
         );
+    }
+
+    private function deletePasswordCode(
+        PasswordPolicyWriteHandler $handler,
+        string $guess,
+    ): int {
+        try {
+            $handler->handle(
+                new UpdateCommand(
+                    new Dn(self::USER_DN),
+                    [Change::delete(
+                        'userPassword',
+                        $guess,
+                    )],
+                ),
+                $this->writeContext(),
+            );
+        } catch (OperationException $e) {
+            return $e->getCode();
+        }
+
+        return ResultCode::SUCCESS;
     }
 
     private function writeContext(?BindToken $token = null): WriteContext

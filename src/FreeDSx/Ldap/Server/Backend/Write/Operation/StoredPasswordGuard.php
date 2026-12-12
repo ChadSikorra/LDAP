@@ -31,6 +31,7 @@ use function array_push;
 use function array_values;
 use function count;
 use function sprintf;
+use function strtolower;
 
 /**
  * Refuses userPassword values a bind could not verify within the limits, or that the writer may not supply.
@@ -73,6 +74,55 @@ readonly class StoredPasswordGuard
         }
 
         return $values;
+    }
+
+    /**
+     * The userPassword values an entry holds, grouped by canonical attribute description.
+     *
+     * @return array<string, list<string>>
+     */
+    public static function valuesByDescription(Entry $entry): array
+    {
+        $password = new Attribute(AttributeTypeOid::NAME_USER_PASSWORD);
+        $byKey = [];
+
+        foreach ($entry->getAttributes() as $attribute) {
+            if (!$attribute->equals($password)) {
+                continue;
+            }
+
+            $values = array_values($attribute->getValues());
+
+            if ($values === []) {
+                continue;
+            }
+
+            $key = self::strictKey($attribute);
+            $byKey[$key] = [
+                ...($byKey[$key] ?? []),
+                ...$values,
+            ];
+        }
+
+        return $byKey;
+    }
+
+    /**
+     * Canonical strict attribute description key matching how Modify indexes attributes.
+     */
+    public static function strictKey(Attribute $attribute): string
+    {
+        $name = strtolower($attribute->getName());
+
+        if (!$attribute->hasOptions()) {
+            return $name;
+        }
+
+        $options = $attribute->getOptions()->toString(sortedlc: true);
+
+        return $options === ''
+            ? $name
+            : $name . ';' . $options;
     }
 
     /**

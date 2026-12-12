@@ -21,6 +21,7 @@ use FreeDSx\Ldap\Operation\ResultCode;
 use FreeDSx\Ldap\Schema\Matching\EqualityComparatorResolver;
 use FreeDSx\Ldap\Schema\Matching\EquivalentValues;
 use FreeDSx\Ldap\Server\Backend\Write\Command\UpdateCommand;
+use FreeDSx\Ldap\Server\Backend\Write\PasswordDeleteCapture;
 
 /**
  * Applies attribute changes (ADD / DELETE / REPLACE) to an Entry.
@@ -39,29 +40,44 @@ final readonly class UpdateOperation
     public function execute(
         Entry $entry,
         UpdateCommand $command,
+        ?PasswordDeleteCapture $passwordDeleteCapture = null,
     ): Entry {
         $attributes = IndexedEntryAttributes::fromEntry($entry);
 
-        foreach ($command->changes as $change) {
-            match ($change->getType()) {
-                Change::TYPE_ADD => $this->applyAdd(
-                    $attributes,
-                    $change,
-                ),
-                Change::TYPE_DELETE => $this->applyDelete(
-                    $attributes,
-                    $change,
-                ),
-                Change::TYPE_REPLACE => $this->applyReplace(
-                    $attributes,
-                    $change,
-                ),
-                default => throw new OperationException(
-                    sprintf('Unknown modify change type: %d.', $change->getType()),
-                    ResultCode::PROTOCOL_ERROR,
-                ),
-            };
+        foreach ($command->changes as $key => $change) {
+            try {
+                match ($change->getType()) {
+                    Change::TYPE_ADD => $this->applyAdd(
+                        $attributes,
+                        $change,
+                    ),
+                    Change::TYPE_DELETE => $this->applyDelete(
+                        $attributes,
+                        $change,
+                    ),
+                    Change::TYPE_REPLACE => $this->applyReplace(
+                        $attributes,
+                        $change,
+                    ),
+                    default => throw new OperationException(
+                        sprintf(
+                            'Unknown modify change type: %d.',
+                            $change->getType(),
+                        ),
+                        ResultCode::PROTOCOL_ERROR,
+                    ),
+                };
+            } catch (OperationException $e) {
+                $passwordDeleteCapture?->confirmThrownAt(
+                    $key,
+                    $e->getCode(),
+                );
+
+                throw $e;
+            }
         }
+
+        $passwordDeleteCapture?->confirmApplied();
 
         return $attributes->toEntry();
     }

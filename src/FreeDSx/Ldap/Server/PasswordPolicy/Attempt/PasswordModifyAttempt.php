@@ -14,6 +14,8 @@ declare(strict_types=1);
 namespace FreeDSx\Ldap\Server\PasswordPolicy\Attempt;
 
 use FreeDSx\Ldap\Entry\Entry;
+use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
+use FreeDSx\Ldap\Server\Token\TokenInterface;
 use SensitiveParameter;
 
 /**
@@ -24,6 +26,7 @@ final readonly class PasswordModifyAttempt
     /**
      * @param bool $isNewEntry Whether the target is being created here, so its password values are the new ones
      *                         rather than any it previously held.
+     * @param list<string> $oldPasswords
      */
     public function __construct(
         public Entry $target,
@@ -34,5 +37,11 @@ final readonly class PasswordModifyAttempt
         public bool $isSelf,
         public bool $passwordIsCleartext = true,
         public bool $isNewEntry = false,
+        public ?TokenInterface $actor = null,
+        public bool $oldPasswordVerified = false,
+        public bool $verifiesOldPassword = false,
+        public ?PasswordPolicy $policy = null,
+        #[SensitiveParameter]
+        public array $oldPasswords = [],
     ) {}
 }

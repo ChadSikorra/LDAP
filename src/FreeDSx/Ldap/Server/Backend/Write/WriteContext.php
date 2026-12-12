@@ -41,6 +41,7 @@ final readonly class WriteContext
         private ?WriteControlEvaluator $controlEvaluator = null,
         private ControlBag $responseControls = new ControlBag(),
         private ?EntryUpdateCapture $updateCapture = null,
+        private ?PasswordDeleteCapture $passwordDeleteCapture = null,
     ) {
         $this->mode = $mode ?? WriteMode::client();
     }
@@ -186,6 +187,36 @@ final readonly class WriteContext
             $this->controlEvaluator,
             $this->responseControls,
             $updateCapture,
+            $this->passwordDeleteCapture,
+        );
+    }
+
+    /**
+     * Present when the write tracks whether a self value-level password delete failed to match.
+     *
+     * @internal
+     */
+    public function passwordDeleteCapture(): ?PasswordDeleteCapture
+    {
+        return $this->passwordDeleteCapture;
+    }
+
+    /**
+     * The same context recording whether a self value-level password delete fails to match.
+     *
+     * @internal
+     */
+    public function withPasswordDeleteCapture(?PasswordDeleteCapture $passwordDeleteCapture): self
+    {
+        return new self(
+            $this->token,
+            $this->controls,
+            $this->mode,
+            $this->schemaViolations,
+            $this->controlEvaluator,
+            $this->responseControls,
+            $this->updateCapture,
+            $passwordDeleteCapture,
         );
     }
 
@@ -204,6 +235,7 @@ final readonly class WriteContext
             null,
             $this->responseControls,
             $this->updateCapture,
+            $this->passwordDeleteCapture,
         );
     }
 }

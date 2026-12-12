@@ -17,14 +17,18 @@ use FreeDSx\Ldap\Entry\Change;
 use FreeDSx\Ldap\Entry\Dn;
 use FreeDSx\Ldap\Entry\Entry;
 use FreeDSx\Ldap\Exception\OperationException;
+use FreeDSx\Ldap\Operation\ResultCode;
 use FreeDSx\Ldap\Schema\Definition\AttributeTypeOid;
 use FreeDSx\Ldap\Server\Backend\Auth\PasswordStorageService;
 use FreeDSx\Ldap\Server\Backend\ReadBackendInterface;
 use FreeDSx\Ldap\Server\Backend\Write\Command\AddCommand;
 use FreeDSx\Ldap\Server\Backend\Write\Command\UpdateCommand;
+use FreeDSx\Ldap\Server\Backend\Write\Operation\StoredPasswordGuard;
 use FreeDSx\Ldap\Server\PasswordPolicy\Attempt\PasswordModifyAttempt;
 use FreeDSx\Ldap\Server\PasswordPolicy\Guard\PasswordPolicyChangeGuard;
+use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
 use FreeDSx\Ldap\Server\Token\AuthenticatedTokenInterface;
+use FreeDSx\Ldap\Server\Token\TokenInterface;
 
 /**
  * Enforces password policy on a plain ldapmodify of userPassword, delegating the write to a decorated handler.
@@ -47,7 +51,7 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
     ) {}
 
     /**
-     * Anything not setting a password is nothing this has an opinion about.
+     * Enforces policy on writes that set a password or verify an old password through a self delete.
      *
      * @throws OperationException
      */
@@ -55,17 +59,28 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
         WriteRequestInterface $request,
         WriteContext $context,
     ): void {
-        if ($this->newPasswordsFor($request) === []) {
-            $this->writes->handle($request, $context);
+        if ($request instanceof AddCommand) {
+            $this->handleAdd(
+                $request,
+                $context,
+            );
 
             return;
         }
 
-        match (true) {
-            $request instanceof AddCommand => $this->handleAdd($request, $context),
-            $request instanceof UpdateCommand => $this->handleUpdate($request, $context),
-            default => $this->writes->handle($request, $context),
-        };
+        if ($request instanceof UpdateCommand) {
+            $this->handleUpdate(
+                $request,
+                $context,
+            );
+
+            return;
+        }
+
+        $this->writes->handle(
+            $request,
+            $context,
+        );
     }
 
     /**
@@ -79,6 +94,7 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
         WriteContext $context,
     ): void {
         $newPasswords = $this->entryPasswordValues($request->entry);
+
         if ($newPasswords === []) {
             $this->writes->handle(
                 $request,
@@ -92,8 +108,12 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
             $request->entry,
             $newPasswords,
             null,
-            $this->isSelf($context, $request->entry->getDn()),
+            $this->isSelf(
+                $context,
+                $request->entry->getDn(),
+            ),
             isNewEntry: true,
+            actor: $context->getToken(),
         ));
 
         // Carried on the command rather than written after, so the entry is never stored without the state governing
@@ -119,9 +139,17 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
         UpdateCommand $request,
         WriteContext $context,
     ): void {
-        $newPasswords = $this->userPasswordValues($request, self::SET_TYPES);
-        $entry = $this->backend->get($request->dn);
-        if ($newPasswords === [] || $entry === null) {
+        $newPasswords = $this->userPasswordValues(
+            $request,
+            self::SET_TYPES,
+        );
+        $isSelf = $this->isSelf(
+            $context,
+            $request->dn,
+        );
+        $hasPasswordDeletes = $isSelf && $this->hasAnyPasswordDeleteValues($request);
+
+        if ($newPasswords === [] && !$hasPasswordDeletes) {
             $this->writes->handle(
                 $request,
                 $context,
@@ -130,36 +158,172 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
             return;
         }
 
-        $isSelf = $this->isSelf(
-            $context,
-            $request->dn,
+        $entry = $this->backend->get($request->dn);
+
+        if ($entry === null) {
+            $this->writes->handle(
+                $request,
+                $context,
+            );
+
+            return;
+        }
+
+        $storedByKey = StoredPasswordGuard::valuesByDescription($entry);
+        $hasMatchingDeletes = $hasPasswordDeletes && $this->hasMatchingPasswordDeletes(
+            $request,
+            $storedByKey,
         );
+
+        if ($newPasswords === []) {
+            if (!$hasMatchingDeletes) {
+                $this->writes->handle(
+                    $request,
+                    $context,
+                );
+
+                return;
+            }
+
+            $this->handleSelfPasswordDelete(
+                $request,
+                $entry,
+                $context,
+            );
+
+            return;
+        }
+
+        $this->handlePasswordSet(
+            $request,
+            $entry,
+            $newPasswords,
+            $storedByKey,
+            $isSelf,
+            $hasMatchingDeletes,
+            $context,
+        );
+    }
+
+    /**
+     * @throws OperationException
+     */
+    private function handleSelfPasswordDelete(
+        UpdateCommand $request,
+        Entry $entry,
+        WriteContext $context,
+    ): void {
+        $policy = $this->changeGuard->assertOldPasswordVerifiable(
+            $entry,
+            $context->getToken(),
+        );
+        $this->dispatchWithDeleteCapture(
+            $request,
+            $entry,
+            $policy,
+            $context,
+        );
+    }
+
+    /**
+     * @param non-empty-list<string> $newPasswords
+     * @param array<string, list<string>> $storedByKey
+     *
+     * @throws OperationException
+     */
+    private function handlePasswordSet(
+        UpdateCommand $request,
+        Entry $entry,
+        array $newPasswords,
+        array $storedByKey,
+        bool $isSelf,
+        bool $hasPasswordDeletes,
+        WriteContext $context,
+    ): void {
+        $leadingDeletes = $isSelf
+            ? $this->leadingPasswordDeleteValues(
+                $request,
+                $storedByKey,
+            )
+            : [];
         $decision = $this->changeGuard->enforceAll($this->attemptsFor(
             $entry,
             $newPasswords,
-            $this->userPasswordValues($request, [Change::TYPE_DELETE])[0] ?? null,
+            $leadingDeletes[0] ?? null,
             $isSelf,
+            actor: $context->getToken(),
+            verifiesOldPassword: $hasPasswordDeletes,
+            oldPasswords: $leadingDeletes,
         ));
-
-        // One command puts the new password and the state governing it in a single transaction.
-        $this->writes->handle(
-            new UpdateCommand(
-                $request->dn,
-                $request->changes,
-                $decision->changes->changes,
-            ),
-            $context,
+        $command = new UpdateCommand(
+            $request->dn,
+            $request->changes,
+            $decision->changes->changes,
         );
+
+        if ($hasPasswordDeletes) {
+            $this->dispatchWithDeleteCapture(
+                $command,
+                $entry,
+                $decision->policy,
+                $context,
+            );
+        } else {
+            // One command puts the new password and the state governing it in a single transaction.
+            $this->writes->handle(
+                $command,
+                $context,
+            );
+        }
 
         $this->changeGuard->reportStored(
             $decision,
             $entry->getDn(),
         );
 
-        // A successful self-change satisfies any pwdReset requirement. no re-bind needed.
+        // A successful self-change satisfies any pwdReset requirement, with no re-bind needed.
         $token = $context->getToken();
+
         if ($isSelf && $token instanceof AuthenticatedTokenInterface) {
             $token->clearMustChangePassword();
+        }
+    }
+
+    /**
+     * @throws OperationException
+     */
+    private function dispatchWithDeleteCapture(
+        UpdateCommand $command,
+        Entry $entry,
+        ?PasswordPolicy $policy,
+        WriteContext $context,
+    ): void {
+        if ($policy === null) {
+            $this->writes->handle(
+                $command,
+                $context,
+            );
+
+            return;
+        }
+
+        $capture = new PasswordDeleteCapture();
+
+        try {
+            $this->writes->handle(
+                $command,
+                $context->withPasswordDeleteCapture($capture),
+            );
+        } catch (OperationException $e) {
+            if ($capture->hasFailed() && $e->getCode() === ResultCode::NO_SUCH_ATTRIBUTE) {
+                $this->changeGuard->recordOldPasswordFailure(
+                    $entry,
+                    $policy,
+                    $context->getToken(),
+                );
+            }
+
+            throw $e;
         }
     }
 
@@ -167,6 +331,7 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
      * Every value being set must satisfy policy.
      *
      * @param non-empty-list<string> $newPasswords
+     * @param list<string> $oldPasswords
      * @return non-empty-list<PasswordModifyAttempt>
      */
     private function attemptsFor(
@@ -175,6 +340,9 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
         ?string $oldPassword,
         bool $isSelf,
         bool $isNewEntry = false,
+        ?TokenInterface $actor = null,
+        bool $verifiesOldPassword = false,
+        array $oldPasswords = [],
     ): array {
         return array_map(
             fn(string $newPassword): PasswordModifyAttempt => new PasswordModifyAttempt(
@@ -184,23 +352,103 @@ final readonly class PasswordPolicyWriteHandler implements WriteHandlerInterface
                 isSelf: $isSelf,
                 passwordIsCleartext: !$this->passwordStorage->hasScheme($newPassword),
                 isNewEntry: $isNewEntry,
+                actor: $actor,
+                verifiesOldPassword: $verifiesOldPassword,
+                oldPasswords: $oldPasswords,
             ),
             $newPasswords,
         );
     }
 
     /**
-     * New password values a command sets, for whichever operation carries them.
+     * Values in leading untagged userPassword deletes before any change setting that attribute.
      *
+     * @param array<string, list<string>> $storedByKey
      * @return list<string>
      */
-    private function newPasswordsFor(WriteRequestInterface $request): array
+    private function leadingPasswordDeleteValues(
+        UpdateCommand $command,
+        array $storedByKey,
+    ): array {
+        $baseKey = strtolower(AttributeTypeOid::NAME_USER_PASSWORD);
+
+        if (!isset($storedByKey[$baseKey])) {
+            return [];
+        }
+
+        $values = [];
+
+        foreach ($command->changes as $change) {
+            if (!$this->isUserPasswordChange($change)) {
+                continue;
+            }
+
+            $attribute = $change->getAttribute();
+
+            if (StoredPasswordGuard::strictKey($attribute) !== $baseKey) {
+                continue;
+            }
+
+            $changeValues = $attribute->getValues();
+
+            if ($change->getType() !== Change::TYPE_DELETE || $changeValues === []) {
+                break;
+            }
+
+            foreach ($changeValues as $value) {
+                $values[] = $value;
+            }
+        }
+
+        return $values;
+    }
+
+    /**
+     * Whether any value-bearing userPassword delete targets a non-wiped description present on the entry.
+     *
+     * @param array<string, list<string>> $storedByKey
+     */
+    private function hasMatchingPasswordDeletes(
+        UpdateCommand $command,
+        array $storedByKey,
+    ): bool {
+        $wiped = [];
+
+        foreach ($command->changes as $change) {
+            if (!$this->isUserPasswordChange($change)) {
+                continue;
+            }
+
+            $attribute = $change->getAttribute();
+            $strictKey = StoredPasswordGuard::strictKey($attribute);
+            $values = $attribute->getValues();
+            $wipes = $change->getType() === Change::TYPE_REPLACE
+                || ($change->getType() === Change::TYPE_DELETE && $values === []);
+
+            if ($wipes) {
+                $wiped[$strictKey] = true;
+
+                continue;
+            }
+
+            if ($change->getType() !== Change::TYPE_DELETE || isset($wiped[$strictKey])) {
+                continue;
+            }
+
+            if (($storedByKey[$strictKey] ?? []) !== []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function hasAnyPasswordDeleteValues(UpdateCommand $command): bool
     {
-        return match (true) {
-            $request instanceof AddCommand => $this->entryPasswordValues($request->entry),
-            $request instanceof UpdateCommand => $this->userPasswordValues($request, self::SET_TYPES),
-            default => [],
-        };
+        return $this->userPasswordValues(
+            $command,
+            [Change::TYPE_DELETE],
+        ) !== [];
     }
 
     /**

@@ -13,6 +13,8 @@ declare(strict_types=1);
 
 namespace FreeDSx\Ldap\Server\PasswordPolicy\Decision;
 
+use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicy;
+
 /**
  * An accepted password change: the bookkeeping to store with it, and whether it drops history it could not read.
  */
@@ -21,6 +23,7 @@ final readonly class PasswordChangeDecision
     public function __construct(
         public OperationalChanges $changes,
         public bool $dropsUnreadableHistory = false,
+        public ?PasswordPolicy $policy = null,
     ) {}
 
     public static function none(): self
