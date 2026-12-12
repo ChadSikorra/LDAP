@@ -195,6 +195,12 @@ validation policy waives the limit. Linked attributes are exempt.
 See [Schema Validation](Schema.md#how-many-values-an-attribute-may-hold) for the configured default and
 the `X-MAX-VALUES` if you need to override it.
 
+## Attribute Descriptions Length Limits
+
+RFC 4512 places no limit on the length of an attribute description. A description stored here, its type and options
+together, is at most 256 bytes, and a write beyond that is refused with `adminLimitExceeded`. A schema naming a longer
+type is refused when it loads.
+
 ## Paging and the Client Size Limit
 
 RFC 2696 section 3 says a server SHOULD ignore the paging control when the page size is at least the

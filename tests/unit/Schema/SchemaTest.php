@@ -992,7 +992,7 @@ final class SchemaTest extends TestCase
         ));
         $description = 'userPassword;x-' . str_repeat(
             'o',
-            Attribute::MAX_TYPE_LENGTH,
+            Attribute::MAX_DESCRIPTION_LENGTH,
         );
 
         self::assertTrue($this->subject->isConfidential($description));

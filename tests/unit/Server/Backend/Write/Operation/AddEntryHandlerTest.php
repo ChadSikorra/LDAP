@@ -794,10 +794,67 @@ final class AddEntryHandlerTest extends TestCase
                     'objectClass' => ['person'],
                     'cn' => ['Alice'],
                     'sn' => ['Smith'],
-                    'a' . str_repeat('b', Attribute::MAX_TYPE_LENGTH) => ['value'],
+                    'a' . str_repeat(
+                        'b',
+                        Attribute::MAX_DESCRIPTION_LENGTH,
+                    ) => ['value'],
                 ],
             )),
             $this->context(),
+        );
+    }
+
+    #[DataProvider('validationModeProvider')]
+    public function test_an_add_naming_an_option_beyond_the_storage_bound_is_refused_in_every_validation_mode(
+        SchemaValidationMode $mode,
+    ): void {
+        $this->validatedGraph($mode);
+
+        self::expectException(OperationException::class);
+        self::expectExceptionCode(ResultCode::ADMIN_LIMIT_EXCEEDED);
+
+        $this->adds()->handle(
+            new AddCommand(Entry::fromArray(
+                'cn=Alice,dc=example,dc=com',
+                [
+                    'objectClass' => ['person'],
+                    'cn' => ['Alice'],
+                    'sn' => ['Smith'],
+                    str_pad(
+                        'description;x-',
+                        Attribute::MAX_DESCRIPTION_LENGTH + 1,
+                        'o',
+                    ) => ['value'],
+                ],
+            )),
+            $this->context(),
+        );
+    }
+
+    public function test_an_add_naming_a_description_at_the_storage_bound_is_stored(): void
+    {
+        $description = str_pad(
+            'description;x-',
+            Attribute::MAX_DESCRIPTION_LENGTH,
+            'o',
+        );
+
+        $this->adds()->handle(
+            new AddCommand(Entry::fromArray(
+                'cn=Bob,dc=example,dc=com',
+                [
+                    'objectClass' => ['person'],
+                    'cn' => ['Bob'],
+                    'sn' => ['Jones'],
+                    $description => ['value'],
+                ],
+            )),
+            $this->context(),
+        );
+
+        self::assertSame(
+            'value',
+            $this->find('cn=Bob,dc=example,dc=com')?->get($description)?->firstValue(),
         );
     }
 

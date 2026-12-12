@@ -106,7 +106,7 @@ final readonly class SchemaViolationGate
         SchemaWrite $write,
         WriteContext $context,
     ): void {
-        $this->assertTypesStorable($write->entry);
+        $this->assertDescriptionsStorable($write->entry);
         $this->assertTypesNamed($write);
         $this->assertOptionsNamed($write);
         $this->assertRdnTypesDistinct($write);
@@ -127,35 +127,39 @@ final readonly class SchemaViolationGate
     /**
      * @throws OperationException
      */
-    private function assertTypesStorable(Entry $entry): void
+    private function assertDescriptionsStorable(Entry $entry): void
     {
         foreach ($entry->getAttributes() as $attribute) {
-            $this->assertTypeStorable($attribute->getName());
+            $this->assertDescriptionStorable($attribute);
         }
     }
 
     /**
-     * RFC 4512 2.5: a description names a type, and only printable ASCII spells one, whatever the mode allows.
+     * RFC 4512 2.5: a description names a type in printable ASCII, and the directory stores it only up to a length.
      *
      * @throws OperationException
      */
-    private function assertTypeStorable(string $type): void
+    private function assertDescriptionStorable(Attribute $attribute): void
     {
+        $type = $attribute->getName();
+
         if ($type === '' || !Text::isPrintableAscii($type)) {
             throw new OperationException(
                 'The attribute description names no type a schema can define.',
                 ResultCode::UNDEFINED_ATTRIBUTE_TYPE,
             );
         }
-        if (strlen($type) <= Attribute::MAX_TYPE_LENGTH) {
+        $length = strlen($attribute->getDescription());
+
+        if ($length <= Attribute::MAX_DESCRIPTION_LENGTH) {
             return;
         }
 
         throw new OperationException(
             sprintf(
-                'The attribute type is %d bytes, beyond the %d the directory stores.',
-                strlen($type),
-                Attribute::MAX_TYPE_LENGTH,
+                'The attribute description is %d bytes, beyond the %d the directory stores.',
+                $length,
+                Attribute::MAX_DESCRIPTION_LENGTH,
             ),
             ResultCode::ADMIN_LIMIT_EXCEEDED,
         );

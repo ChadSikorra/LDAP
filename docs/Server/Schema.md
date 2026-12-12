@@ -68,7 +68,7 @@ Failures return one of these codes, with a diagnostic naming the attribute or cl
 | `attributeOrValueExists` (20)    | An attribute given twice, a value repeated under an equivalent spelling         |
 | `objectClassModsProhibited` (69) | Changing the structural object class                                            |
 | `namingViolation` (64)           | A naming attribute with no equality matching rule, an operational or linked one |
-| `adminLimitExceeded` (11)        | More values than the attribute's limit                                          |
+| `adminLimitExceeded` (11)        | An attribute past its [value](Conformance.md#attributes-have-a-value-ceiling) or [description length](Conformance.md#attribute-descriptions-length-limits) limit |
 
 ## Entry Requirements
 

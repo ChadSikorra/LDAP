@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS entries (
 -- Named apart from entries.entry_id so the correlated filter and sort SQL cannot bind to the inner scope.
 CREATE TABLE IF NOT EXISTS entry_attribute_values (
     owner_entry_id   BIGINT NOT NULL,
-    attr_name_lower  VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    attr_name_lower  VARCHAR(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     value_lower      VARCHAR(255) NOT NULL,
     value_original   TEXT NOT NULL,
     naming_context_id BIGINT NOT NULL,
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS entry_attribute_values (
 -- Values of a linked attribute: a reference to the target entry.
 CREATE TABLE IF NOT EXISTS entry_attribute_links (
     owner_entry_id   BIGINT NOT NULL,
-    attr_name_lower  VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    attr_name_lower  VARCHAR(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     target_entry_id  BIGINT NOT NULL,
     target_uid       VARCHAR(1024) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     UNIQUE KEY uq_link (owner_entry_id, attr_name_lower, target_entry_id, target_uid),
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS entry_attribute_links (
 -- Values naming an entry that is not stored yet: invisible to reads until the target arrives.
 CREATE TABLE IF NOT EXISTS entry_link_pending (
     owner_entry_id   BIGINT NOT NULL,
-    attr_name_lower  VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    attr_name_lower  VARCHAR(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     target_lc_dn     VARBINARY(3072) NOT NULL,
     target_value     TEXT COLLATE utf8mb4_bin NOT NULL,
     target_uid       VARCHAR(1024) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS entry_link_pending (
 -- Values a replica's refresh holds back from its writes: linked once the refresh has placed every entry.
 CREATE TABLE IF NOT EXISTS entry_link_deferred (
     owner_entry_id   BIGINT NOT NULL,
-    attr_name_lower  VARCHAR(512) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    attr_name_lower  VARCHAR(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     target_value     TEXT COLLATE utf8mb4_bin NOT NULL,
     INDEX idx_deferred_owner (owner_entry_id),
     CONSTRAINT fk_deferred_owner FOREIGN KEY (owner_entry_id)
