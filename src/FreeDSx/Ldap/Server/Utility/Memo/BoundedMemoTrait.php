@@ -13,8 +13,6 @@ declare(strict_types=1);
 
 namespace FreeDSx\Ldap\Server\Utility\Memo;
 
-use FreeDSx\Ldap\Entry\Attribute;
-
 use function count;
 use function is_string;
 use function strlen;
@@ -29,6 +27,11 @@ use function strlen;
 trait BoundedMemoTrait
 {
     /**
+     * Longest key remembered, which covers an attribute description or an assertion value such as a DN.
+     */
+    public const MAX_KEY_LENGTH = 512;
+
+    /**
      * Remembers the answer under the key unless the key is too long to keep, and returns it.
      *
      * @param T $answer
@@ -39,7 +42,7 @@ trait BoundedMemoTrait
         mixed $answer,
     ): mixed {
         // A longer key could keep a client's string alive for as long as the memo lives.
-        if (is_string($key) && strlen($key) > Attribute::MAX_TYPE_LENGTH) {
+        if (is_string($key) && strlen($key) > self::MAX_KEY_LENGTH) {
             return $answer;
         }
         $full = count($this->answers) >= $this->capacity;

@@ -45,11 +45,9 @@ class Attribute implements IteratorAggregate, Countable, Stringable
     use EscapeTrait;
 
     /**
-     * Longest attribute type allowed.
-     *
-     * The backend keys on these, and they should have a sane limit.
+     * Longest attribute description, its type and options together, the directory stores.
      */
-    public const MAX_TYPE_LENGTH = 512;
+    public const MAX_DESCRIPTION_LENGTH = 256;
 
     private const ESCAPE_MAP = [
         '\\' => '\5c',
@@ -219,7 +217,7 @@ class Attribute implements IteratorAggregate, Countable, Stringable
      */
     public static function isStorableType(string $type): bool
     {
-        return strlen($type) <= self::MAX_TYPE_LENGTH
+        return strlen($type) <= self::MAX_DESCRIPTION_LENGTH
             && Text::isPrintableAscii($type);
     }
 

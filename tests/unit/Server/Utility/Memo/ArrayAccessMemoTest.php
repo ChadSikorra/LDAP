@@ -13,7 +13,6 @@ declare(strict_types=1);
 
 namespace Tests\Unit\FreeDSx\Ldap\Server\Utility\Memo;
 
-use FreeDSx\Ldap\Entry\Attribute;
 use FreeDSx\Ldap\Server\Utility\Memo\ArrayAccessMemo;
 use FreeDSx\Ldap\Server\Utility\Memo\MemoScope;
 use PHPUnit\Framework\TestCase;
@@ -116,11 +115,11 @@ final class ArrayAccessMemoTest extends TestCase
         );
     }
 
-    public function test_it_remembers_a_key_as_long_as_an_attribute_type(): void
+    public function test_it_remembers_a_key_at_the_longest_length_kept(): void
     {
         $key = str_repeat(
             'k',
-            Attribute::MAX_TYPE_LENGTH,
+            ArrayAccessMemo::MAX_KEY_LENGTH,
         );
 
         $this->subject->remember(
@@ -141,7 +140,7 @@ final class ArrayAccessMemoTest extends TestCase
             $this->subject->remember(
                 str_repeat(
                     'k',
-                    Attribute::MAX_TYPE_LENGTH + 1,
+                    ArrayAccessMemo::MAX_KEY_LENGTH + 1,
                 ),
                 'x',
             ),

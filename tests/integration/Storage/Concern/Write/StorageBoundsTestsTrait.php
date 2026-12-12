@@ -202,7 +202,10 @@ trait StorageBoundsTestsTrait
                 '--validation-mode=lenient',
             ],
         );
-        $type = 'a' . str_repeat('b', Attribute::MAX_TYPE_LENGTH - 1);
+        $type = 'a' . str_repeat(
+            'b',
+            Attribute::MAX_DESCRIPTION_LENGTH - 1,
+        );
 
         $this->asAdmin(fn(LdapClient $admin) => $admin->send(Operations::add(new Entry(
             'cn=longattr,dc=foo,dc=bar',
@@ -223,7 +226,10 @@ trait StorageBoundsTestsTrait
     public function testAnOverLongAttributeTypeIsRefusedAndTheSessionSurvives(): void
     {
         $this->authenticateAdmin();
-        $type = 'a' . str_repeat('b', Attribute::MAX_TYPE_LENGTH);
+        $type = 'a' . str_repeat(
+            'b',
+            Attribute::MAX_DESCRIPTION_LENGTH,
+        );
 
         try {
             $this->ldapClient()->send(
@@ -245,6 +251,42 @@ trait StorageBoundsTestsTrait
         }
 
         // The refusal answers the operation rather than dropping the connection, so the session still serves.
+        self::assertNotNull($this->ldapClient()->read('cn=admin,dc=foo,dc=bar'));
+    }
+
+    public function testAnOverLongAttributeOptionIsRefusedAndTheSessionSurvives(): void
+    {
+        $this->authenticateAdmin();
+        $description = str_pad(
+            'description;x-',
+            Attribute::MAX_DESCRIPTION_LENGTH + 1,
+            'o',
+        );
+
+        try {
+            $this->ldapClient()->send(
+                Operations::add(Entry::fromArray(
+                    'cn=toolongoption,dc=foo,dc=bar',
+                    [
+                        'objectClass' => [
+                            'top',
+                            'inetOrgPerson',
+                        ],
+                        'cn' => 'toolongoption',
+                        'sn' => 'Too Long',
+                        $description => 'value',
+                    ],
+                )),
+                Controls::relaxRules(),
+            );
+            self::fail('An attribute option beyond the storage bound should have been refused.');
+        } catch (OperationException $e) {
+            self::assertSame(
+                ResultCode::ADMIN_LIMIT_EXCEEDED,
+                $e->getCode(),
+            );
+        }
+
         self::assertNotNull($this->ldapClient()->read('cn=admin,dc=foo,dc=bar'));
     }
 

@@ -245,7 +245,7 @@ final class SchemaDefinitionParser
                 'The attribute type "%s" names a type of %d bytes, beyond the %d the directory stores, or one that is not ASCII.',
                 $oid,
                 strlen($name),
-                Attribute::MAX_TYPE_LENGTH,
+                Attribute::MAX_DESCRIPTION_LENGTH,
             ));
         }
     }

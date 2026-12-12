@@ -455,6 +455,35 @@ final class UpdateEntryHandlerTest extends TestCase
         }
     }
 
+    #[DataProvider('validationModeProvider')]
+    public function test_a_change_naming_an_option_beyond_the_storage_bound_is_refused_in_every_validation_mode(
+        SchemaValidationMode $mode,
+    ): void {
+        $this->validatedGraph($mode);
+
+        self::expectException(OperationException::class);
+        self::expectExceptionCode(ResultCode::ADMIN_LIMIT_EXCEEDED);
+
+        $this->modify(Change::add(
+            str_pad(
+                'description;x-',
+                Attribute::MAX_DESCRIPTION_LENGTH + 1,
+                'o',
+            ),
+            'value',
+        ));
+    }
+
+    /**
+     * @return iterable<string, array{SchemaValidationMode}>
+     */
+    public static function validationModeProvider(): iterable
+    {
+        foreach (SchemaValidationMode::cases() as $mode) {
+            yield $mode->name => [$mode];
+        }
+    }
+
     public function test_a_system_write_bypasses_the_no_user_modification_check(): void
     {
         $this->validatedGraph(SchemaValidationMode::Strict);
