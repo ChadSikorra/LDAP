@@ -17,9 +17,13 @@ use FreeDSx\Ldap\Operation\OperationType;
 use FreeDSx\Ldap\Server\Metrics\Observation\ConnectionObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\ReplicaState;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskState;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskTransition;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Server\Metrics\Recorder\SwooleTableMetricsRecorder;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ReplicaMetrics;
+use FreeDSx\Ldap\Server\Metrics\Snapshot\TaskMetrics;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\FreeDSx\Ldap\RequiresExtensionsTrait;
@@ -485,6 +489,62 @@ final class SwooleTableMetricsRecorderTest extends TestCase
         );
     }
 
+    public function test_it_reports_each_tasks_state_restarts_and_failures(): void
+    {
+        $this->observeTask(TaskTransition::Started);
+        $this->observeTask(TaskTransition::Failed);
+        $this->observeTask(TaskTransition::Restarted);
+        $this->observeTask(TaskTransition::Failed);
+
+        self::assertEquals(
+            ['replica-sync' => new TaskMetrics(
+                TaskState::Restarting,
+                1,
+                2,
+                1_000,
+            )],
+            $this->subject->snapshot()->tasks,
+        );
+    }
+
+    public function test_a_restarted_worker_shows_the_tasks_its_predecessor_ran_as_stopped_and_keeps_their_counts(): void
+    {
+        $table = SwooleTableMetricsRecorder::createTable(1024);
+        $this->subject = new SwooleTableMetricsRecorder($table);
+        $this->subject->beginWorker(0);
+        $this->observeTask(TaskTransition::Started);
+        $this->observeTask(TaskTransition::Failed);
+        $this->observeTask(TaskTransition::Restarted);
+
+        $restarted = new SwooleTableMetricsRecorder($table);
+        $restarted->beginWorker(0);
+
+        self::assertEquals(
+            ['replica-sync' => new TaskMetrics(
+                TaskState::Stopped,
+                1,
+                1,
+                1_000,
+            )],
+            $restarted->snapshot()->tasks,
+        );
+    }
+
+    public function test_another_worker_starting_leaves_the_task_state_alone(): void
+    {
+        $table = SwooleTableMetricsRecorder::createTable(1024);
+        $this->subject = new SwooleTableMetricsRecorder($table);
+        $this->subject->beginWorker(1);
+        $this->observeTask(TaskTransition::Started);
+
+        (new SwooleTableMetricsRecorder($table))->beginWorker(0);
+
+        self::assertSame(
+            TaskState::Running,
+            $this->subject->snapshot()->tasks['replica-sync']->state ?? null,
+        );
+    }
+
     public function test_another_worker_starting_leaves_the_replica_state_alone(): void
     {
         $table = SwooleTableMetricsRecorder::createTable(1024);
@@ -560,6 +620,15 @@ final class SwooleTableMetricsRecorderTest extends TestCase
             resultCode: $resultCode,
             bindMethod: $bindMethod,
             searchScope: $searchScope,
+        ));
+    }
+
+    private function observeTask(TaskTransition $transition): void
+    {
+        $this->subject->taskObserved(new TaskObservation(
+            'replica-sync',
+            $transition,
+            1_000,
         ));
     }
 }

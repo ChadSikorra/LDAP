@@ -71,6 +71,10 @@ determined is left off rather than returned empty.
 | `replicaLastSuccessTime` | The last time the sync made progress. |
 | `replicaLastFailureTime` | The last time the sync failed. |
 | `replicaConsecutiveFailures` | Failures since the sync last made progress. |
+| `taskStateByName` | Each long-lived background task's state, e.g. `replica-sync=running`: `running`, `restarting` while it waits to start again after ending before shutdown, or `stopped`. This and the three below appear only when such a task runs, as on a replica. |
+| `taskRestartsByName` | How often each task was started again after it ended before shutdown. |
+| `taskFailuresByName` | How often each task failed: it threw, was killed, returned before shutdown, or could not be started. |
+| `taskLastFailureTimeByName` | When each task last failed, for those that have. |
 
 Apart from `replicaConsecutiveFailures`, counters are monotonic since start and never reset; sample and diff them to get
 rates. A restart starts them over.
@@ -88,7 +92,9 @@ Open it to others with `withMonitorAccess()`, as shown in
 * `cn=monitor` is fully live.
 * `operationsInProgressByType` is reported.
 * When the worker running the replica restarts, `replicaState` shows `stopped` until it syncs again and
-  `replicaConsecutiveFailures` starts over; the times are kept.
+  `replicaConsecutiveFailures` starts over; the times are kept. `taskStateByName` likewise shows its tasks as `stopped`
+  until they start again, and the task counts are kept; the new worker starting them counts as neither a restart nor a
+  failure.
 
 **PCNTL** (forks per connection):
 
@@ -96,7 +102,7 @@ Open it to others with `withMonitorAccess()`, as shown in
 * Operation counts, traffic totals, and breakdowns are best-effort and current to within about one accept cycle.
 * `operationsInProgressByType` is omitted: it is a per-child gauge the parent serving `cn=monitor` cannot aggregate.
 * The replica reports its state from its own process. If that process dies after it starts syncing, `replicaState`
-  shows `stopped`, as the runner does not restart it.
+  shows `stopped` until the runner starts it again and it reports anew.
 * Monitor data is published to a JSON file, by default a uniquely named file the parent creates in the system temp directory for each run; set `setMonitorSnapshotPath()` to relocate it.
 
 For per-operation aggregation that survives saturation or spans instances, prefer a push exporter.
@@ -111,7 +117,8 @@ $options->setMetricsRecorder($myRecorder);
 
 It is notified of each operation start (`operationStarted`) and completion (`operationObserved`), transport traffic
 (`trafficObserved`), connection lifecycle event (`connectionObserved`), journal prune (`journalObserved`), change in a
-replica's sync state (`replicaObserved`), server start, and config reload. The recorder and `cn=monitor` are
+replica's sync state (`replicaObserved`), long-lived background task start, failure, restart and stop
+(`taskObserved`), server start, and config reload. The recorder and `cn=monitor` are
 independent, so the two options compose:
 
 | `setMonitorEnabled` | `setMetricsRecorder` | Result |

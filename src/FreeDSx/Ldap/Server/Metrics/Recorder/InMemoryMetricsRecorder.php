@@ -19,6 +19,8 @@ use FreeDSx\Ldap\Server\Metrics\Observation\JournalObservation;
 use FreeDSx\Ldap\Server\Metrics\MetricsRecorderInterface;
 use FreeDSx\Ldap\Server\Metrics\MetricsSnapshotProvider;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskState;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Server\Metrics\Rollup\MetricsDelta;
 use FreeDSx\Ldap\Server\Metrics\Rollup\MetricsRollupInterface;
@@ -29,6 +31,7 @@ use FreeDSx\Ldap\Server\Metrics\Snapshot\LifecycleMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\MetricsSnapshot;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\OperationMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ReplicaMetrics;
+use FreeDSx\Ldap\Server\Metrics\Snapshot\TaskMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\TrafficMetrics;
 
 use function max;
@@ -110,6 +113,11 @@ final class InMemoryMetricsRecorder implements MetricsRecorderInterface, Metrics
      * The state recorded since the last delta was taken, which a delta carries only when it changed.
      */
     private ?ReplicaMetrics $replicaChange = null;
+
+    /**
+     * @var array<string, TaskMetrics>
+     */
+    private array $tasks = [];
 
     /**
      * @var array<string, int<0, max>>
@@ -236,6 +244,12 @@ final class InMemoryMetricsRecorder implements MetricsRecorderInterface, Metrics
         $this->replicaChange = $replica;
     }
 
+    public function taskObserved(TaskObservation $observation): void
+    {
+        $task = $this->tasks[$observation->task] ?? new TaskMetrics(TaskState::Stopped);
+        $this->tasks[$observation->task] = $task->after($observation);
+    }
+
     public function serverStarted(int $startedAt): void
     {
         $this->startedAt = $startedAt;
@@ -271,6 +285,7 @@ final class InMemoryMetricsRecorder implements MetricsRecorderInterface, Metrics
             $this->trafficMetrics(),
             $this->journalMetrics(),
             $this->replica,
+            $this->tasks,
         );
     }
 

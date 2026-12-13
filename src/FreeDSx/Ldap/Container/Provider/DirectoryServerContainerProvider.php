@@ -232,12 +232,15 @@ use FreeDSx\Ldap\Server\PasswordPolicy\PasswordPolicyResolver;
 use FreeDSx\Ldap\Server\PasswordPolicy\Replica\ReplicaPasswordStateStoreInterface;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\BackgroundTasksInterface;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\LongLivedTask;
+use FreeDSx\Ldap\Server\System\Process\BackgroundTask\LongLivedTasks;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\LongLivedTaskRunner;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\PcntlBackgroundTasks;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\PeriodicTaskRunner;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\TaskProcesses;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\PeriodicTask;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\SwooleBackgroundTasks;
+use FreeDSx\Ldap\Server\System\Process\BackgroundTask\TaskLifecycle;
+use FreeDSx\Ldap\Server\System\Process\Restart\RestartPolicy;
 use FreeDSx\Ldap\Server\System\Process\Signals\PcntlShutdownSignals;
 use FreeDSx\Ldap\Server\ServerProtocolFactory;
 use FreeDSx\Ldap\Server\ServerProtocolFactoryInterface;
@@ -442,6 +445,7 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
             ServerProtocolHandlerFactory::class => $this->makeServerProtocolHandlerFactory(...),
             ClockInterface::class => static fn(): ClockInterface => new SystemClock(),
             BackgroundTasksInterface::class => $this->makeBackgroundTasks(...),
+            LongLivedTasks::class => $this->makeLongLivedTasks(...),
             ListenerContributorInterface::class => $this->makeListenerContributor(...),
             DirectoryPreparationInterface::class => $this->makeDirectoryPreparation(...),
         ];
@@ -1301,43 +1305,17 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
             );
         }
 
-        $longLivedTasks = [];
-        $daemon = $this->makeReplicaDaemon($container, hostManagedShutdown: true);
-        if ($daemon !== null) {
-            $longLivedTasks[] = new LongLivedTask(
-                LdapReplica::TASK_NAME,
-                $daemon->run(...),
-                $daemon->stop(...),
-            );
-        }
-        $forwardWorker = $this->makeForwardWorker(
-            $container,
-            hostManagedShutdown: true,
-        );
-        if ($forwardWorker !== null) {
-            $longLivedTasks[] = new LongLivedTask(
-                PasswordPolicyForwardWorker::TASK_NAME,
-                $forwardWorker->run(...),
-                $forwardWorker->stop(...),
-            );
-        }
-
-        $options = $container->get(ServerOptions::class);
-
         return new SwooleBackgroundTasks(
-            $periodicTasks,
-            $longLivedTasks,
-            new EventLogger(
-                $options->getLogger(),
-                $options->getEventLogPolicy(),
-            ),
+            periodicTasks: $periodicTasks,
+            longLivedTasks: $container->get(LongLivedTasks::class)->tasks,
+            restartPolicy: $container->get(RestartPolicy::class),
+            lifecycle: $container->get(TaskLifecycle::class),
+            clock: $container->get(ClockInterface::class),
         );
     }
 
     private function makePcntlBackgroundTasks(Container $container): PcntlBackgroundTasks
     {
-        $options = $container->get(ServerOptions::class);
-
         $periodicTasks = [];
 
         if ($this->sweepableJournal($container) !== null) {
@@ -1350,62 +1328,70 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
             );
         }
 
-        $longLivedTasks = [];
-        if ($options->getConsumerConfig() !== null) {
-            $longLivedTasks[] = new LongLivedTask(
-                LdapReplica::TASK_NAME,
-                function () use ($container): void {
-                    $this->makeReplicaDaemon($container, hostManagedShutdown: false)?->run();
-                },
-            );
-        }
-        if ($this->makeForwardWorker($container, hostManagedShutdown: false) !== null) {
-            $longLivedTasks[] = new LongLivedTask(
-                PasswordPolicyForwardWorker::TASK_NAME,
-                function () use ($container): void {
-                    $this->makeForwardWorker(
-                        $container,
-                        hostManagedShutdown: false,
-                    )?->run();
-                },
-            );
-        }
-
         $processes = $container->get(TaskProcesses::class);
+        $lifecycle = $container->get(TaskLifecycle::class);
 
         return new PcntlBackgroundTasks(
             $processes,
             new PeriodicTaskRunner(
                 $processes,
                 $periodicTasks,
+                $lifecycle,
             ),
             new LongLivedTaskRunner(
-                $processes,
-                $longLivedTasks,
-                new EventLogger(
-                    $options->getLogger(),
-                    $options->getEventLogPolicy(),
-                ),
+                processes: $processes,
+                tasks: $container->get(LongLivedTasks::class)->tasks,
+                restartPolicy: $container->get(RestartPolicy::class),
+                lifecycle: $lifecycle,
+                clock: $container->get(ClockInterface::class),
             ),
         );
     }
 
     /**
-     * The replica's password-policy forward worker when replica mode is configured, else null.
-     *
-     * @param bool $hostManagedShutdown true under Swoole (the runner calls stop()), false under PCNTL (the forked child owns its signals)
+     * The replica's sync daemon and password-policy forward worker, each built afresh for every start.
      */
-    private function makeForwardWorker(
-        Container $container,
-        bool $hostManagedShutdown,
-    ): ?PasswordPolicyForwardWorker {
+    private function makeLongLivedTasks(Container $container): LongLivedTasks
+    {
         $options = $container->get(ServerOptions::class);
         $config = $options->getConsumerConfig();
 
         if ($config === null) {
-            return null;
+            return new LongLivedTasks();
         }
 
+        // Under PCNTL each task's process owns its shutdown signals, where under Swoole the runner stops the task.
+        $hostManagedShutdown = $options->isRunnerMode(RunnerMode::Swoole);
+
+        return new LongLivedTasks([
+            new LongLivedTask(
+                LdapReplica::TASK_NAME,
+                fn(): LdapReplica => $this->makeReplicaDaemon(
+                    $container,
+                    $config,
+                    $hostManagedShutdown,
+                ),
+            ),
+            new LongLivedTask(
+                PasswordPolicyForwardWorker::TASK_NAME,
+                fn(): PasswordPolicyForwardWorker => $this->makeForwardWorker(
+                    $container,
+                    $config,
+                    $hostManagedShutdown,
+                ),
+            ),
+        ]);
+    }
+
+    /**
+     * @param bool $hostManagedShutdown true under Swoole (the runner calls stop()), false under PCNTL (the forked child owns its signals)
+     */
+    private function makeForwardWorker(
+        Container $container,
+        ConsumerConfig $config,
+        bool $hostManagedShutdown,
+    ): PasswordPolicyForwardWorker {
+        $options = $container->get(ServerOptions::class);
         $primary = new PrimaryConnectionFactory($config);
         $forwarder = new PasswordPolicyForwarder(
             $container->get(ReplicaPasswordStateStoreInterface::class),
@@ -1435,20 +1421,14 @@ final class DirectoryServerContainerProvider implements ContainerProviderInterfa
     }
 
     /**
-     * The replica sync daemon when replica mode is configured, else null.
-     *
      * @param bool $hostManagedShutdown true under Swoole (the runner calls stop()), false under PCNTL (the forked child owns its signals)
      */
     private function makeReplicaDaemon(
         Container $container,
+        ConsumerConfig $config,
         bool $hostManagedShutdown,
-    ): ?LdapReplica {
+    ): LdapReplica {
         $options = $container->get(ServerOptions::class);
-        $config = $options->getConsumerConfig();
-
-        if ($config === null) {
-            return null;
-        }
 
         // A listen blocks in its read, which the idle timeout bounds so a primary that goes silent is noticed.
         $idleTimeout = $config->getIdleTimeout();

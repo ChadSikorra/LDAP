@@ -33,6 +33,8 @@ use FreeDSx\Ldap\Server\Metrics\Observation\ConnectionObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\JournalObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\ReplicaState;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskTransition;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Exception\MetricsSnapshotException;
 use FreeDSx\Ldap\Server\Metrics\MetricsSnapshotProvider;
@@ -411,6 +413,55 @@ final class ServerMonitorHandlerTest extends TestCase
 
         self::assertNull($entry->get('replicaState'));
         self::assertNull($entry->get('replicaConsecutiveFailures'));
+    }
+
+    public function test_it_reports_each_long_lived_tasks_state_restarts_and_failures(): void
+    {
+        $this->metrics->taskObserved(new TaskObservation(
+            'replica-sync',
+            TaskTransition::Started,
+            1_700_000_000,
+        ));
+        $this->metrics->taskObserved(new TaskObservation(
+            'password-policy-forward',
+            TaskTransition::Started,
+            1_700_000_000,
+        ));
+        $this->metrics->taskObserved(new TaskObservation(
+            'replica-sync',
+            TaskTransition::Failed,
+            1_700_000_060,
+        ));
+        $this->metrics->taskObserved(new TaskObservation(
+            'replica-sync',
+            TaskTransition::Restarted,
+            1_700_000_061,
+        ));
+
+        $entry = $this->handleAndCaptureEntry();
+
+        self::assertSame(
+            [
+                ['replica-sync=running', 'password-policy-forward=running'],
+                ['replica-sync=1', 'password-policy-forward=0'],
+                ['replica-sync=1', 'password-policy-forward=0'],
+                ['replica-sync=20231114221420Z'],
+            ],
+            [
+                $entry->get('taskStateByName')?->getValues(),
+                $entry->get('taskRestartsByName')?->getValues(),
+                $entry->get('taskFailuresByName')?->getValues(),
+                $entry->get('taskLastFailureTimeByName')?->getValues(),
+            ],
+        );
+    }
+
+    public function test_it_omits_the_task_attributes_when_no_long_lived_task_runs(): void
+    {
+        $entry = $this->handleAndCaptureEntry();
+
+        self::assertNull($entry->get('taskStateByName'));
+        self::assertNull($entry->get('taskRestartsByName'));
     }
 
     public function test_it_reports_connections_closed_by_a_lost_dependency(): void

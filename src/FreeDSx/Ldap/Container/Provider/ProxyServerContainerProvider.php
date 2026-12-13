@@ -19,7 +19,6 @@ use FreeDSx\Ldap\Container\Contributor\ProxyListenerContributor;
 use FreeDSx\Ldap\Protocol\Queue\Budget\HeldRequestSize;
 use FreeDSx\Ldap\ProxyOptions;
 use FreeDSx\Ldap\ProxyServerOptions;
-use FreeDSx\Ldap\Server\Logging\EventLogger;
 use FreeDSx\Ldap\Server\Initialization\ConfigurationChecks;
 use FreeDSx\Ldap\Server\Initialization\DirectoryPreparationInterface;
 use FreeDSx\Ldap\Server\Initialization\NoDirectoryPreparation;
@@ -31,6 +30,8 @@ use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\PcntlBackgroundTasks
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\PeriodicTaskRunner;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\TaskProcesses;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\SwooleBackgroundTasks;
+use FreeDSx\Ldap\Server\System\Process\BackgroundTask\TaskLifecycle;
+use FreeDSx\Ldap\Server\System\Process\Restart\RestartPolicy;
 use FreeDSx\Ldap\Server\ServerProtocolFactory;
 use FreeDSx\Ldap\Server\ServerProtocolFactoryInterface;
 use FreeDSx\Ldap\Server\ServerRunner\RunnerMode;
@@ -70,16 +71,15 @@ final class ProxyServerContainerProvider implements ContainerProviderInterface
     private function makeBackgroundTasks(Container $container): BackgroundTasksInterface
     {
         $options = $container->get(ProxyServerOptions::class);
-        $eventLogger = new EventLogger(
-            $options->getLogger(),
-            $options->getEventLogPolicy(),
-        );
+        $restartPolicy = $container->get(RestartPolicy::class);
+        $lifecycle = $container->get(TaskLifecycle::class);
 
         if ($options->isRunnerMode(RunnerMode::Swoole)) {
             return new SwooleBackgroundTasks(
-                [],
-                [],
-                $eventLogger,
+                periodicTasks: [],
+                longLivedTasks: [],
+                restartPolicy: $restartPolicy,
+                lifecycle: $lifecycle,
             );
         }
 
@@ -90,11 +90,13 @@ final class ProxyServerContainerProvider implements ContainerProviderInterface
             new PeriodicTaskRunner(
                 $processes,
                 [],
+                $lifecycle,
             ),
             new LongLivedTaskRunner(
-                $processes,
-                [],
-                $eventLogger,
+                processes: $processes,
+                tasks: [],
+                restartPolicy: $restartPolicy,
+                lifecycle: $lifecycle,
             ),
         );
     }

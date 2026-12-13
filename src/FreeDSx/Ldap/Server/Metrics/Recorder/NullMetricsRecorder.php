@@ -18,6 +18,7 @@ use FreeDSx\Ldap\Server\Metrics\Observation\ConnectionObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\JournalObservation;
 use FreeDSx\Ldap\Server\Metrics\MetricsRecorderInterface;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ReplicaMetrics;
 
@@ -39,6 +40,8 @@ final class NullMetricsRecorder implements MetricsRecorderInterface
     public function journalObserved(JournalObservation $observation): void {}
 
     public function replicaObserved(ReplicaMetrics $replica): void {}
+
+    public function taskObserved(TaskObservation $observation): void {}
 
     public function serverStarted(int $startedAt): void {}
 

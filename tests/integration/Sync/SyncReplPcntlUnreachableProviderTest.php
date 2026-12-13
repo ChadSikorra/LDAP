@@ -13,8 +13,12 @@ declare(strict_types=1);
 
 namespace Tests\Integration\FreeDSx\Ldap\Sync;
 
+use FreeDSx\Ldap\Entry\Entry;
+use FreeDSx\Ldap\Server\Logging\ServerEvent;
+
 use function array_map;
 use function exec;
+use function in_array;
 use function posix_kill;
 use function sprintf;
 
@@ -46,7 +50,7 @@ final class SyncReplPcntlUnreachableProviderTest extends SyncReplUnreachableProv
         static::tearDownSharedServer();
     }
 
-    public function test_a_replica_whose_process_dies_is_shown_as_stopped(): void
+    public function test_a_replica_whose_process_dies_is_started_again(): void
     {
         $this->createServerProcess(
             'tcp',
@@ -60,10 +64,28 @@ final class SyncReplPcntlUnreachableProviderTest extends SyncReplUnreachableProv
                 SIGKILL,
             );
         }
-        $this->waitForServerOutput('A background task failed.');
-        $monitor = $this->waitForReplicaMonitor(self::replicaStateIs('stopped'));
+        $this->waitForServerOutput(ServerEvent::TaskRestarted->messageTemplate());
+        $monitor = $this->waitForReplicaMonitor(static fn(Entry $monitor): bool => in_array(
+            'replica-sync=1',
+            $monitor->get('taskRestartsByName')?->getValues() ?? [],
+            true,
+        ));
 
-        self::assertNotNull($monitor->get('replicaLastFailureTime'));
+        self::assertSame(
+            [true, true],
+            [
+                in_array(
+                    'replica-sync=1',
+                    $monitor->get('taskFailuresByName')?->getValues() ?? [],
+                    true,
+                ),
+                in_array(
+                    'replica-sync=running',
+                    $monitor->get('taskStateByName')?->getValues() ?? [],
+                    true,
+                ),
+            ],
+        );
     }
 
     /**

@@ -14,9 +14,14 @@ declare(strict_types=1);
 namespace FreeDSx\Ldap\Server\System\Process\BackgroundTask;
 
 use Closure;
-use FreeDSx\Ldap\Server\Logging\EventContext;
-use FreeDSx\Ldap\Server\Logging\EventLogger;
-use FreeDSx\Ldap\Server\Logging\ServerEvent;
+use FreeDSx\Ldap\Server\Logging\TaskFailedReason;
+use FreeDSx\Ldap\Server\System\Clock\ClockInterface;
+use FreeDSx\Ldap\Server\System\Clock\EpochMicroseconds;
+use FreeDSx\Ldap\Server\System\Clock\Sleeper\CoroutineStoppableSleeper;
+use FreeDSx\Ldap\Server\System\Clock\Sleeper\StoppableSleeperInterface;
+use FreeDSx\Ldap\Server\System\Clock\SystemClock;
+use FreeDSx\Ldap\Server\System\Process\Restart\RestartPolicy;
+use FreeDSx\Ldap\Server\System\Process\Restart\RestartTracker;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
 use Throwable;
@@ -38,13 +43,24 @@ final class SwooleBackgroundTasks implements BackgroundTasksInterface
     private array $wakeups = [];
 
     /**
+     * The instance each long-lived task is running, for a stop to reach.
+     *
+     * @var array<string, LongLivedRunnableInterface>
+     */
+    private array $running = [];
+
+    /**
      * @param list<PeriodicTask> $periodicTasks
      * @param list<LongLivedTask> $longLivedTasks
+     * @param StoppableSleeperInterface $restartSleeper waits out the restart delays, which a stop ends.
      */
     public function __construct(
         private readonly array $periodicTasks,
         private readonly array $longLivedTasks,
-        private readonly EventLogger $eventLogger = new EventLogger(null),
+        private readonly RestartPolicy $restartPolicy,
+        private readonly TaskLifecycle $lifecycle = new TaskLifecycle(),
+        private readonly StoppableSleeperInterface $restartSleeper = new CoroutineStoppableSleeper(),
+        private readonly ClockInterface $clock = new SystemClock(),
     ) {}
 
     public function onChildStart(Closure $onStart): void
@@ -58,7 +74,7 @@ final class SwooleBackgroundTasks implements BackgroundTasksInterface
             $this->startPeriodic($task);
         }
         foreach ($this->longLivedTasks as $task) {
-            Coroutine::create(fn() => $this->runLongLived($task));
+            Coroutine::create(fn() => $this->superviseLongLived($task));
         }
     }
 
@@ -80,10 +96,9 @@ final class SwooleBackgroundTasks implements BackgroundTasksInterface
         foreach ($this->wakeups as $wakeup) {
             $wakeup->close();
         }
-        foreach ($this->longLivedTasks as $task) {
-            if ($task->stop !== null) {
-                ($task->stop)();
-            }
+        $this->restartSleeper->stop();
+        foreach ($this->running as $instance) {
+            $instance->stop();
         }
     }
 
@@ -100,24 +115,73 @@ final class SwooleBackgroundTasks implements BackgroundTasksInterface
                     break;
                 }
 
-                $this->guard($task->name, $task->run);
+                $this->guard(
+                    $task->name,
+                    $task->run,
+                );
             }
         });
     }
 
-    private function runLongLived(LongLivedTask $task): void
+    /**
+     * Runs a fresh instance of the task until shutdown, starting another after a delay whenever one ends before then.
+     */
+    private function superviseLongLived(LongLivedTask $task): void
     {
-        if (!$this->guard($task->name, $task->run) || $this->stopping) {
-            return;
+        $restarts = new RestartTracker($this->restartPolicy);
+
+        while (!$this->stopping) {
+            $this->lifecycle->started(
+                $task->name,
+                $restarts,
+            );
+            $startedAt = $this->now();
+
+            if (!$this->runOnce($task)) {
+                break;
+            }
+
+            $this->restartSleeper->sleep($restarts->ended((int) (($this->now() - $startedAt) * 1000)));
         }
 
-        $this->eventLogger->record(
-            ServerEvent::TaskFailed,
-            [
-                'task' => $task->name,
-                EventContext::REASON => 'exited',
-            ],
+        $this->lifecycle->stopped($task->name);
+    }
+
+    /**
+     * Runs one instance of the task, counting its end as a failure unless a stop ended it.
+     *
+     * @return bool whether the task should start again, which it should unless the tasks are stopping
+     */
+    private function runOnce(LongLivedTask $task): bool
+    {
+        $hasReturned = $this->guard(
+            $task->name,
+            function () use ($task): void {
+                $instance = ($task->make)();
+                $this->running[$task->name] = $instance;
+                // A stop while the instance was built could not reach it.
+                if (!$this->stopping) {
+                    $instance->run();
+                }
+            },
         );
+        unset($this->running[$task->name]);
+
+        if ($this->stopping) {
+            return false;
+        }
+        if (!$hasReturned) {
+            $this->lifecycle->failedAsReported($task->name);
+
+            return true;
+        }
+
+        $this->lifecycle->failed(
+            $task->name,
+            TaskFailedReason::Exited,
+        );
+
+        return true;
     }
 
     /**
@@ -133,12 +197,9 @@ final class SwooleBackgroundTasks implements BackgroundTasksInterface
         try {
             $run();
         } catch (Throwable $e) {
-            $this->eventLogger->record(
-                ServerEvent::TaskFailed,
-                [
-                    'task' => $name,
-                    EventContext::REASON => 'error',
-                ],
+            $this->lifecycle->logFailure(
+                $name,
+                TaskFailedReason::Error,
                 cause: $e,
             );
 
@@ -146,5 +207,13 @@ final class SwooleBackgroundTasks implements BackgroundTasksInterface
         }
 
         return true;
+    }
+
+    /**
+     * The current time in seconds.
+     */
+    private function now(): float
+    {
+        return EpochMicroseconds::fromDateTime($this->clock->now()) / 1_000_000;
     }
 }

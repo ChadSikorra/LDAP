@@ -13,17 +13,20 @@ declare(strict_types=1);
 
 namespace Tests\Unit\FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl;
 
-use FreeDSx\Ldap\Server\Logging\EventLogger;
 use FreeDSx\Ldap\Server\Metrics\Recorder\InMemoryMetricsRecorder;
 use FreeDSx\Ldap\Server\Metrics\Rollup\MetricsDelta;
 use FreeDSx\Ldap\Server\Metrics\Rollup\MetricsRollupCoordinator;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\JournalMetrics;
+use FreeDSx\Ldap\Server\System\Clock\ExponentialBackoff;
+use FreeDSx\Ldap\Server\System\Process\BackgroundTask\LongLivedRunnableInterface;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\LongLivedTask;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\LongLivedTaskRunner;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\PcntlBackgroundTasks;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\PeriodicTaskRunner;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\Pcntl\TaskProcesses;
 use FreeDSx\Ldap\Server\System\Process\BackgroundTask\PeriodicTask;
+use FreeDSx\Ldap\Server\System\Process\BackgroundTask\TaskLifecycle;
+use FreeDSx\Ldap\Server\System\Process\Restart\RestartPolicy;
 use PHPUnit\Framework\TestCase;
 use Tests\Support\FreeDSx\Ldap\RequiresExtensionsTrait;
 use Tests\Support\FreeDSx\Ldap\Server\System\Process\Child\ScriptedChildReporters;
@@ -59,14 +62,22 @@ final class PcntlBackgroundTasksTest extends TestCase
                     0.0,
                     static function (): void {},
                 )],
+                new TaskLifecycle(),
             ),
             new LongLivedTaskRunner(
-                $processes,
-                [new LongLivedTask(
+                processes: $processes,
+                tasks: [new LongLivedTask(
                     'replica-sync',
-                    static function (): void {},
+                    fn(): LongLivedRunnableInterface => $this->createMock(LongLivedRunnableInterface::class),
                 )],
-                new EventLogger(null),
+                restartPolicy: new RestartPolicy(
+                    new ExponentialBackoff(
+                        0.5,
+                        30.0,
+                    ),
+                    earlyEndMilliseconds: 60_000,
+                ),
+                lifecycle: new TaskLifecycle(),
             ),
         );
     }

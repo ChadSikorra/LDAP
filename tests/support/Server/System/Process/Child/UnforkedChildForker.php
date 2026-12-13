@@ -14,6 +14,7 @@ declare(strict_types=1);
 namespace Tests\Support\FreeDSx\Ldap\Server\System\Process\Child;
 
 use Closure;
+use FreeDSx\Ldap\Exception\ForkFailedException;
 use FreeDSx\Ldap\Server\System\Process\Child\ChildForker;
 
 /**
@@ -23,11 +24,35 @@ final class UnforkedChildForker extends ChildForker
 {
     public const PID = 2147483646;
 
+    public int $starts = 0;
+
+    /**
+     * Runs as each start begins, before its child is tracked, as a signal handled mid-start would.
+     *
+     * @var ?Closure(): void
+     */
+    public ?Closure $onStart = null;
+
+    /**
+     * @param int $failingStarts how many of the first starts fail as a fork would.
+     */
+    public function __construct(private int $failingStarts = 0) {}
+
     public function start(
         Closure $inChild,
         Closure $track,
         Closure $inParent,
     ): void {
+        if ($this->onStart !== null) {
+            ($this->onStart)();
+        }
+        if ($this->failingStarts > 0) {
+            $this->failingStarts--;
+
+            throw new ForkFailedException('Unable to fork a child process: a scripted failure');
+        }
+
+        $this->starts++;
         $track(self::PID);
         $inParent(self::PID);
     }

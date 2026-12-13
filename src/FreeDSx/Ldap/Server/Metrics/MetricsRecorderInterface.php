@@ -17,6 +17,7 @@ use FreeDSx\Ldap\Operation\OperationType;
 use FreeDSx\Ldap\Server\Metrics\Observation\ConnectionObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\JournalObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ReplicaMetrics;
 
@@ -53,6 +54,11 @@ interface MetricsRecorderInterface
      * Records the replica's latest sync state, which replaces the one recorded before it.
      */
     public function replicaObserved(ReplicaMetrics $replica): void;
+
+    /**
+     * Records a long-lived background task starting, failing, being restarted or stopping.
+     */
+    public function taskObserved(TaskObservation $observation): void;
 
     /**
      * @param int $startedAt The server start time as a Unix timestamp.

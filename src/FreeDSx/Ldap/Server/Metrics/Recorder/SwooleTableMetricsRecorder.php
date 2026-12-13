@@ -20,6 +20,9 @@ use FreeDSx\Ldap\Server\Metrics\Observation\JournalObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
 use FreeDSx\Ldap\Operation\OperationType;
 use FreeDSx\Ldap\Server\Metrics\Observation\ReplicaState;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskState;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskTransition;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ConnectionMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\JournalMetrics;
@@ -27,9 +30,11 @@ use FreeDSx\Ldap\Server\Metrics\Snapshot\LifecycleMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\MetricsSnapshot;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\OperationMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ReplicaMetrics;
+use FreeDSx\Ldap\Server\Metrics\Snapshot\TaskMetrics;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\TrafficMetrics;
 use FreeDSx\Ldap\Server\Metrics\WorkerScopedMetricsInterface;
 use Swoole\Table;
+use UnitEnum;
 
 use function array_search;
 use function is_int;
@@ -108,6 +113,22 @@ final class SwooleTableMetricsRecorder implements
      */
     private const REPLICA_WORKER = 'replica.worker';
 
+    /**
+     * The state's position among the cases plus one, keyed by task name.
+     */
+    private const TASK_STATE = 'task.state.';
+
+    private const TASK_RESTARTS = 'task.restarts.';
+
+    private const TASK_FAILURES = 'task.failures.';
+
+    private const TASK_LAST_FAILURE = 'task.lastFailureAt.';
+
+    /**
+     * The worker that runs the tasks.
+     */
+    private const TASK_WORKER = 'task.worker';
+
     private const TRAFFIC_SENT = 'traffic.sent';
 
     private const TRAFFIC_RECEIVED = 'traffic.received';
@@ -150,6 +171,7 @@ final class SwooleTableMetricsRecorder implements
         }
 
         $this->stopReplicaOf($workerId);
+        $this->stopTasksOf($workerId);
 
         // Reporting for duty is what makes the worker count an observation rather than a prediction.
         $this->set(
@@ -293,7 +315,40 @@ final class SwooleTableMetricsRecorder implements
         // Written last, since the state is what puts the other rows in a snapshot.
         $this->set(
             self::REPLICA_STATE,
-            $this->replicaStateCode($replica->state),
+            $this->caseCode(
+                $replica->state,
+                ReplicaState::cases(),
+            ),
+        );
+    }
+
+    /**
+     * The counts are shared rows that a restarted worker keeps from its predecessor.
+     */
+    public function taskObserved(TaskObservation $observation): void
+    {
+        $task = $observation->task;
+
+        match ($observation->transition) {
+            TaskTransition::Restarted => $this->add(
+                self::TASK_RESTARTS . $task,
+                1,
+            ),
+            TaskTransition::Failed => $this->recordTaskFailure($observation),
+            TaskTransition::Started,
+            TaskTransition::Stopped => null,
+        };
+        $this->set(
+            self::TASK_WORKER,
+            $this->workerId,
+        );
+        // Written last, since the state is what puts the other rows in a snapshot.
+        $this->set(
+            self::TASK_STATE . $task,
+            $this->caseCode(
+                TaskState::after($observation->transition),
+                TaskState::cases(),
+            ),
         );
     }
 
@@ -334,6 +389,7 @@ final class SwooleTableMetricsRecorder implements
         $active = 0;
         $reloadCount = 0;
         $workers = 0;
+        $taskStates = [];
 
         foreach ($this->table as $key => $row) {
             $value = $row[self::COLUMN];
@@ -377,6 +433,8 @@ final class SwooleTableMetricsRecorder implements
                     => $binds[$this->suffix($key, self::BIND_METHOD)] = $value,
                 $this->isKeyFor($key, self::SEARCH_SCOPE)
                     => $scopes[$this->suffix($key, self::SEARCH_SCOPE)] = $value,
+                $this->isKeyFor($key, self::TASK_STATE)
+                    => $taskStates[$this->suffix($key, self::TASK_STATE)] = $value,
                 default => null,
             };
         }
@@ -420,7 +478,70 @@ final class SwooleTableMetricsRecorder implements
                 pruneFailures: $this->get(self::JOURNAL_PRUNE_FAILURES),
             ),
             replica: $this->replicaMetrics(),
+            tasks: $this->taskMetrics($taskStates),
         );
+    }
+
+    /**
+     * @param array<string, int> $taskStates
+     * @return array<string, TaskMetrics>
+     */
+    private function taskMetrics(array $taskStates): array
+    {
+        $tasks = [];
+
+        foreach ($taskStates as $task => $code) {
+            $state = TaskState::cases()[$code - 1] ?? null;
+            if ($state === null) {
+                continue;
+            }
+
+            $tasks[$task] = new TaskMetrics(
+                state: $state,
+                restarts: $this->get(self::TASK_RESTARTS . $task),
+                failures: $this->get(self::TASK_FAILURES . $task),
+                lastFailureAt: $this->get(self::TASK_LAST_FAILURE . $task),
+            );
+        }
+
+        return $tasks;
+    }
+
+    private function recordTaskFailure(TaskObservation $observation): void
+    {
+        $this->add(
+            self::TASK_FAILURES . $observation->task,
+            1,
+        );
+        $this->set(
+            self::TASK_LAST_FAILURE . $observation->task,
+            $observation->at,
+        );
+    }
+
+    /**
+     * The tasks a restarted worker's predecessor ran read as stopped until the worker starts them again.
+     */
+    private function stopTasksOf(int $workerId): void
+    {
+        if ($this->get(self::TASK_WORKER) !== $workerId) {
+            return;
+        }
+
+        $stopped = $this->caseCode(
+            TaskState::Stopped,
+            TaskState::cases(),
+        );
+        foreach ($this->table as $key => $row) {
+            if (!$this->isKeyFor($key, self::TASK_STATE)) {
+                continue;
+            }
+
+            $this->set(
+                $key,
+                $stopped,
+            );
+        }
     }
 
     private function replicaMetrics(): ?ReplicaMetrics
@@ -450,15 +571,25 @@ final class SwooleTableMetricsRecorder implements
 
         $this->set(
             self::REPLICA_STATE,
-            $this->replicaStateCode(ReplicaState::Stopped),
+            $this->caseCode(
+                ReplicaState::Stopped,
+                ReplicaState::cases(),
+            ),
         );
     }
 
-    private function replicaStateCode(ReplicaState $state): int
-    {
+    /**
+     * The case's position among its cases plus one, as 0 means nothing was recorded.
+     *
+     * @param list<UnitEnum> $cases
+     */
+    private function caseCode(
+        UnitEnum $case,
+        array $cases,
+    ): int {
         $position = array_search(
-            $state,
-            ReplicaState::cases(),
+            $case,
+            $cases,
             true,
         );
 

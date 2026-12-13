@@ -18,6 +18,7 @@ use FreeDSx\Ldap\Server\Metrics\Observation\ConnectionObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\JournalObservation;
 use FreeDSx\Ldap\Server\Metrics\MetricsRecorderInterface;
 use FreeDSx\Ldap\Server\Metrics\Observation\OperationObservation;
+use FreeDSx\Ldap\Server\Metrics\Observation\TaskObservation;
 use FreeDSx\Ldap\Server\Metrics\Observation\TrafficObservation;
 use FreeDSx\Ldap\Server\Metrics\Snapshot\ReplicaMetrics;
 use FreeDSx\Ldap\Server\Metrics\WorkerScopedMetricsInterface;
@@ -91,6 +92,13 @@ final readonly class MetricsRecorderChain implements MetricsRecorderInterface, W
     {
         foreach ($this->recorders as $recorder) {
             $recorder->replicaObserved($replica);
+        }
+    }
+
+    public function taskObserved(TaskObservation $observation): void
+    {
+        foreach ($this->recorders as $recorder) {
+            $recorder->taskObserved($observation);
         }
     }
 
