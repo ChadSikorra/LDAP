@@ -29,12 +29,26 @@ final readonly class ReadBounds
      * @param ?float $deadline When the read must stop, or null for no time bound.
      * @param int $lookthroughLimit Candidates the read may examine, or zero for no bound.
      * @param ?PageSlice $slice Where to resume and how many candidates to hand over, or null for the whole result.
+     * @param int $sizeHint The number of entries the caller can return, or zero for no hint.
      */
     public function __construct(
         public ?float $deadline = null,
         public int $lookthroughLimit = 0,
         private ?PageSlice $slice = null,
+        private int $sizeHint = 0,
     ) {}
+
+    /**
+     * Allow one more match to signal overflow, leaving the rest available if access checks hide entries.
+     */
+    public function firstBatchSize(int $batchSize): int
+    {
+        if ($this->slice !== null || $this->sizeHint <= 0 || $this->sizeHint >= $batchSize) {
+            return $batchSize;
+        }
+
+        return $this->sizeHint + 1;
+    }
 
     /**
      * Candidates this read may hand over, or null when it is not bounded to a slice.

@@ -71,9 +71,9 @@ final readonly class StorageListOptionsFactory
         SearchReadOptions $read = new SearchReadOptions(),
     ): StorageListOptions {
         $limits = $read->limits ?? $this->limits;
-        $timeLimit = $this->effectiveTimeLimit(
+        $timeLimit = $this->effectiveLimit(
             $request->getTimeLimit(),
-            $limits,
+            $limits->maxSearchTimeLimit(),
         );
 
         return new StorageListOptions(
@@ -96,6 +96,10 @@ final readonly class StorageListOptionsFactory
                     : null),
                 lookthroughLimit: $limits->maxSearchLookthrough(),
                 slice: $read->slice,
+                sizeHint: $this->effectiveLimit(
+                    $request->getSizeLimit(),
+                    $limits->maxSearchSize(),
+                ),
             ),
         );
     }
@@ -210,12 +214,10 @@ final readonly class StorageListOptionsFactory
     /**
      * The smaller of the requested and server limits, where zero on either side means unbounded.
      */
-    private function effectiveTimeLimit(
+    private function effectiveLimit(
         int $requestLimit,
-        SearchLimits $limits,
+        int $serverMax,
     ): int {
-        $serverMax = $limits->maxSearchTimeLimit();
-
         if ($serverMax === 0) {
             return $requestLimit;
         }
