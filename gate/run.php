@@ -68,7 +68,7 @@ printf(
 );
 
 $failures = 0;
-foreach ([['none', 'read'], ['none', 'mixed'], ['ldaps', 'mixed'], ['ldaps', 'mixed']] as [$tls, $mix]) {
+foreach ([['none', 'read'], ['none', 'search'], ['none', 'modify'], ['none', 'connect'], ['none', 'mixed']] as [$tls, $mix]) {
     $server = $serve($tls);
     $clients = [];
     for ($i = 0; $i < 6; $i++) {

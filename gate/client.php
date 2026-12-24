@@ -51,8 +51,8 @@ $warmUntil = hrtime(true) + 1_000_000_000;
 $until = $warmUntil + (int) $seconds * 1_000_000_000;
 while (($start = hrtime(true)) < $until) {
     $roll = mt_rand(1, 100);
-    $op = $mix === 'read'
-        ? 'read'
+    $op = $mix !== 'mixed'
+        ? $mix
         : match (true) {
             $roll <= 65 => 'read',
             $roll <= 80 => 'search',

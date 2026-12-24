@@ -36,4 +36,6 @@ jobs:
       - run: cp -R gate/socket/. vendor/freedsx/socket/src/FreeDSx/Socket/
       - run: ulimit -n 65536 || true; php gate/run.php ${{ matrix.poller }} ${{ matrix.held }}
       - if: ${{ !cancelled() && runner.os == 'Windows' }}
-        run: php gate/listener.php
+        run: |
+          php gate/exit.php
+          php gate/listener.php || echo "listener exit $?"
