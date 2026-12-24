@@ -1,0 +1,39 @@
+name: Gate
+on:
+  push:
+    branches: [windows-gate]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, php: '8.6', poller: native, held: 1000 }
+          - { os: windows-latest, php: '8.6', poller: select, held: 400 }
+          - { os: windows-latest, php: '8.4', poller: select, held: 400 }
+          - { os: ubuntu-latest, php: '8.6', poller: native, held: 1000 }
+          - { os: ubuntu-latest, php: '8.4', poller: select, held: 400 }
+    name: ${{ matrix.os }} ${{ matrix.php }} ${{ matrix.poller }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite, openssl, mbstring, sockets, opcache
+          ini-values: opcache.enable_cli=1, opcache.jit=function, opcache.jit_buffer_size=64M
+          coverage: none
+          tools: composer:2.9
+      - run: composer install --no-interaction --no-progress --ignore-platform-reqs
+      - run: cp -R gate/socket/. vendor/freedsx/socket/src/FreeDSx/Socket/
+      - run: ulimit -n 65536 || true; php gate/run.php ${{ matrix.poller }} ${{ matrix.held }}
+      - if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: php gate/listener.php

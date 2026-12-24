@@ -39,7 +39,7 @@ readonly class RunnerExtensionsRequirement implements RequirementInterface
             throw new RuntimeException('The Swoole extension is required to use the Swoole runner.');
         }
 
-        if (!$isSwoole && (!extension_loaded('pcntl') || !extension_loaded('posix'))) {
+        if ($this->options->isRunnerMode(RunnerMode::Pcntl) && (!extension_loaded('pcntl') || !extension_loaded('posix'))) {
             throw new RuntimeException(
                 'The pcntl and posix extensions are required to fork and manage child processes '
                 . '(not available on Windows).',

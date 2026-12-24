@@ -94,8 +94,6 @@ use FreeDSx\Ldap\Server\ServerRunner\Swoole\WorkerReloadRequester;
 use FreeDSx\Ldap\Server\SocketServerFactory;
 use FreeDSx\Ldap\ServerListenerOptionsInterface;
 
-use function posix_getpid;
-
 /**
  * Registers the listener services shared by every server type: the socket, runner, reload, and metrics.
  *
@@ -122,7 +120,7 @@ final class ServerListenerContainerProvider implements ContainerProviderInterfac
             ReloadRequesterInterface::class => static fn(): ReloadRequesterInterface => new NoReloadRequester(),
             // Resolved first in the process that owns the server, before it forks.
             OwnerReloadRequester::class => static fn(): OwnerReloadRequester => new OwnerReloadRequester(
-                posix_getpid(),
+                (int) getmypid(),
             ),
             WorkerReloadRequester::class => static fn(): WorkerReloadRequester => new WorkerReloadRequester(
                 new SwooleProcessControl(),
@@ -213,7 +211,9 @@ final class ServerListenerContainerProvider implements ContainerProviderInterfac
     {
         return $container->get(ServerListenerOptionsInterface::class)->isRunnerMode(RunnerMode::Swoole)
             ? new CoroutineSleeper()
-            : new BlockingSleeper();
+            : ($container->get(ServerListenerOptionsInterface::class)->isRunnerMode(RunnerMode::Fiber)
+                ? new \FreeDSx\Ldap\Server\ServerRunner\Fiber\FiberSleeper()
+                : new BlockingSleeper());
     }
 
     /**
@@ -260,6 +260,13 @@ final class ServerListenerContainerProvider implements ContainerProviderInterfac
                     $workers,
                 )
                 : new SwooleServerRunner($workerFactory);
+        }
+
+        if ($options->isRunnerMode(RunnerMode::Fiber)) {
+            return new \FreeDSx\Ldap\Server\ServerRunner\Fiber\FiberServerRunner(
+                $this->makeRunnerConfiguration($container),
+                $container->get(SocketServerFactory::class),
+            );
         }
 
         return new PcntlServerRunner(

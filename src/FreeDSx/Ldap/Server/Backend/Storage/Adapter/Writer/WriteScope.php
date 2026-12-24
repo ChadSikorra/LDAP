@@ -2,36 +2,20 @@
 
 declare(strict_types=1);
 
-/**
- * This file is part of the FreeDSx LDAP package.
- *
- * (c) Chad Sikorra <Chad.Sikorra@gmail.com>
- *
- * For the full copyright and license information, please view the LICENSE
- * file that was distributed with this source code.
- */
-
 namespace FreeDSx\Ldap\Server\Backend\Storage\Adapter\Writer;
 
+use Fiber;
 use Swoole\Coroutine;
 
-/**
- * Tracks whether the caller is running inside the serialized writer's open transaction.
- *
- * @author Chad Sikorra <Chad.Sikorra@gmail.com>
- */
 final class WriteScope
 {
-    /**
-     * Coroutine that opened the outermost write, or null when none is open; -1 when there is no coroutine at all.
-     */
     private ?int $owner = null;
 
     private int $depth = 0;
 
     public function enter(): void
     {
-        $this->owner = Coroutine::getCid();
+        $this->owner = self::me();
         $this->depth++;
     }
 
@@ -44,12 +28,21 @@ final class WriteScope
         }
     }
 
-    /**
-     * True only on the coroutine holding the write, so a concurrent reader is never routed into its transaction.
-     */
     public function isActive(): bool
     {
         return $this->depth > 0
-            && $this->owner === Coroutine::getCid();
+            && $this->owner === self::me();
+    }
+
+    private static function me(): int
+    {
+        $fiber = Fiber::getCurrent();
+        if ($fiber !== null) {
+            return spl_object_id($fiber);
+        }
+
+        return class_exists(Coroutine::class, false)
+            ? Coroutine::getCid()
+            : -1;
     }
 }

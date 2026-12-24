@@ -54,9 +54,11 @@ readonly class SocketServerFactory
             $this->removeExistingSocketIfNeeded($resource);
         }
 
-        $writeTimeoutEnforcer = $this->runner === RunnerMode::Swoole
-            ? new SwooleTimerEnforcer()
-            : new BlockingSelectEnforcer();
+        $writeTimeoutEnforcer = match ($this->runner) {
+            RunnerMode::Swoole => new SwooleTimerEnforcer(),
+            RunnerMode::Fiber => new \FreeDSx\Socket\Spike\FiberWriteEnforcer(),
+            RunnerMode::Pcntl => new BlockingSelectEnforcer(),
+        };
 
         $socketServerOptions = (new SocketServerOptions())
             ->setTransport(Transport::from($this->network->getTransport()))
@@ -75,7 +77,7 @@ readonly class SocketServerFactory
             ->setSslAllowSelfSigned($this->network->getSslAllowSelfSigned())
             ->setSslCaCert($this->network->getSslCaCert())
             ->setTimeoutHandshake($this->network->getSslHandshakeTimeout())
-            ->setReusePort($this->reusePort)
+            ->setReusePort($this->reusePort || $this->runner === RunnerMode::Fiber)
             ->setTcpNoDelay(!$isUnixSocket);
 
         return $this->bind(

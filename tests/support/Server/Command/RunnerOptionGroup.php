@@ -108,6 +108,7 @@ final class RunnerOptionGroup implements ListenerOptionGroupInterface
         return match ($runner) {
             'pcntl' => RunnerMode::Pcntl,
             'swoole' => RunnerMode::Swoole,
+            'fiber' => RunnerMode::Fiber,
             default => throw new InvalidOptionException(
                 "Invalid --runner value: {$runner}. Expected one of: pcntl, swoole.",
             ),

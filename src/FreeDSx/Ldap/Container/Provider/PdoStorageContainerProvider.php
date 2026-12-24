@@ -396,12 +396,14 @@ final class PdoStorageContainerProvider implements ContainerProviderInterface
         }
 
         $open = $connector->open(...);
-        $reads = $container->get(ServerOptions::class)->isRunnerMode(RunnerMode::Swoole)
-            ? new CoroutinePdoConnectionProvider($open)
-            : new SharedPdoConnectionProvider(
+        $reads = match ($container->get(ServerOptions::class)->getRunnerConfig()->getMode()) {
+            RunnerMode::Swoole => new CoroutinePdoConnectionProvider($open),
+            RunnerMode::Fiber => new \FreeDSx\Ldap\Server\ServerRunner\Fiber\FiberPdoConnectionProvider($open),
+            RunnerMode::Pcntl => new SharedPdoConnectionProvider(
                 $initial,
                 $open,
-            );
+            ),
+        };
 
         return new RoutingPdoConnectionProvider(
             $reads,

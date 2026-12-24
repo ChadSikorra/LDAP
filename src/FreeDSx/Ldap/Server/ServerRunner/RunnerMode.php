@@ -23,4 +23,6 @@ enum RunnerMode: string
     case Pcntl = 'pcntl';
 
     case Swoole = 'swoole';
+
+    case Fiber = 'fiber';
 }
