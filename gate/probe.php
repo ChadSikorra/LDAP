@@ -8,9 +8,9 @@ openssl_x509_export($certificate, $certificateText);
 openssl_pkey_export($key, $keyText);
 $file = tempnam(sys_get_temp_dir(), 'probe');
 file_put_contents($file, $certificateText . $keyText);
-printf("%s %s %s\n", PHP_OS_FAMILY, PHP_VERSION, OPENSSL_VERSION_TEXT);
+printf("%s %s %s, sockets %s\n", PHP_OS_FAMILY, PHP_VERSION, OPENSSL_VERSION_TEXT, extension_loaded('sockets') ? 'yes' : 'no');
 
-function pair(string $file): array
+function pair(string $file, bool $tls): array
 {
     $ssl = ['local_cert' => $file, 'verify_peer' => false, 'verify_peer_name' => false];
     $listener = stream_socket_server('tcp://127.0.0.1:0', context: stream_context_create(['ssl' => $ssl]));
@@ -19,7 +19,7 @@ function pair(string $file): array
     stream_set_blocking($client, false);
     stream_set_blocking($server, false);
     stream_set_read_buffer($server, 0);
-    $results = [0, 0];
+    $results = $tls ? [0, 0] : [true, true];
     for ($end = microtime(true) + 5; $results !== [true, true] && microtime(true) < $end; usleep(1000)) {
         $results[0] = $results[0] === true ?: @stream_socket_enable_crypto($server, true, STREAM_CRYPTO_METHOD_TLS_SERVER);
         $results[1] = $results[1] === true ?: @stream_socket_enable_crypto($client, true, STREAM_CRYPTO_METHOD_TLS_CLIENT);
@@ -28,66 +28,73 @@ function pair(string $file): array
     return [$server, $client];
 }
 
-function ready($stream, string $for): string
+function isWritable($stream): bool
 {
-    $sets = ['read' => [], 'write' => [], 'except' => []];
-    $sets[$for] = [$stream];
-    $count = stream_select($sets['read'], $sets['write'], $sets['except'], 0, 5_000);
+    $read = $except = null;
+    $write = [$stream];
 
-    return $count === 1 ? 'yes' : 'no';
+    return stream_select($read, $write, $except, 0, 20_000) === 1;
 }
 
-function signals($server): string
+function fill($server): int
 {
-    error_clear_last();
-    $written = @fwrite($server, str_repeat('x', 1 << 20));
-    $warning = error_get_last()['message'] ?? '';
-    $name = stream_socket_get_name($server, true);
-    $empty = @stream_socket_sendto($server, '');
-    $peeked = @stream_socket_recvfrom($server, 1, STREAM_PEEK);
+    $total = 0;
+    $chunk = str_repeat('x', 65536);
+    while (isWritable($server) && $total < 300_000_000) {
+        $total += (int) @fwrite($server, $chunk);
+    }
 
-    return sprintf(
-        'fwrite %s | warning "%s" | name %s | empty send %s | raw peek %s | eof %s | readable %s | writable %s | except %s',
-        var_export($written, true),
-        trim(substr($warning, 0, 90)),
-        $name === false ? 'false' : 'known',
-        var_export($empty, true),
-        $peeked === false ? 'false' : strlen($peeked) . ' bytes',
-        var_export(stream_get_meta_data($server)['eof'], true),
-        ready($server, 'read'),
-        ready($server, 'write'),
-        ready($server, 'except'),
-    );
+    return $total;
 }
 
-foreach (['leaves', 'leaves, server has not read', 'goodbye and FIN, does not read', 'goodbye and FIN, keeps reading', 'only stops reading'] as $case) {
-    [$server, $client] = pair($file);
-    usleep(50_000);
-    while (!in_array(fread($client, 8192), ['', false], true)) {
-        continue;
-    }
-    echo "\n== $case\n";
-    if (str_starts_with($case, 'leaves')) {
-        fclose($client);
-    }
-    if (str_starts_with($case, 'goodbye')) {
-        @stream_socket_enable_crypto($client, false);
-        stream_socket_shutdown($client, STREAM_SHUT_WR);
-    }
-    usleep(100_000);
-    if ($case !== 'leaves, server has not read') {
-        printf("read %s, feof %s\n", var_export(fread($server, 8192), true), var_export(feof($server), true));
-    }
-    $last = '';
-    for ($i = 1, $end = microtime(true) + 3; $i <= 200 && microtime(true) < $end; $i++) {
-        $line = signals($server);
-        if ($line !== $last) {
-            echo "  $i: $line\n";
-        }
-        $last = $line;
-        if (str_ends_with($case, 'keeps reading')) {
-            stream_socket_recvfrom($client, 1 << 20);
-        }
-    }
-    echo "  $i: ended\n";
+function timed(Closure $call): string
+{
+    $start = hrtime(true);
+    $call();
+
+    return sprintf('%4d ms', (hrtime(true) - $start) / 1e6);
 }
+
+$cases = [
+    'close' => [],
+    'shutdown both, close' => [STREAM_SHUT_RDWR],
+    'shutdown write, close' => [STREAM_SHUT_WR],
+    'no linger, close' => ['linger'],
+];
+foreach ([false, true] as $tls) {
+    foreach (['idle client', 'client that does not read', 'client that left'] as $kind) {
+        foreach ($cases as $name => $steps) {
+            [$server, $client] = pair($file, $tls);
+            $filled = $kind === 'idle client' ? 0 : fill($server);
+            if ($kind === 'client that left') {
+                fclose($client);
+                usleep(50_000);
+            }
+            $before = isWritable($server) ? 'yes' : 'no';
+            $stepTime = '      -';
+            $after = $before;
+            foreach ($steps as $step) {
+                if ($step === 'linger' && !extension_loaded('sockets')) {
+                    continue;
+                }
+                $stepTime = timed(static fn() => $step === 'linger'
+                    ? socket_set_option(socket_import_stream($server), SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0])
+                    : @stream_socket_shutdown($server, $step));
+                $after = isWritable($server) ? 'yes' : 'no';
+            }
+            $closeTime = timed(static fn() => fclose($server));
+            printf(
+                "%-5s %-26s %-22s sent %9d | writable %-3s | step %s, then writable %-3s | close %s\n",
+                $tls ? 'TLS' : 'plain',
+                $kind,
+                $name,
+                $filled,
+                $before,
+                $stepTime,
+                $after,
+                $closeTime,
+            );
+        }
+    }
+}
+unlink($file);
