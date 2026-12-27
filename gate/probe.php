@@ -18,6 +18,7 @@ function pair(string $file, bool $tls): array
     $server = stream_socket_accept($listener);
     stream_set_blocking($client, false);
     stream_set_blocking($server, false);
+    $socket = socket_import_stream($server);
     stream_set_read_buffer($server, 0);
     $results = $tls ? [0, 0] : [true, true];
     for ($end = microtime(true) + 5; $results !== [true, true] && microtime(true) < $end; usleep(1000)) {
@@ -25,7 +26,7 @@ function pair(string $file, bool $tls): array
         $results[1] = $results[1] === true ?: @stream_socket_enable_crypto($client, true, STREAM_CRYPTO_METHOD_TLS_CLIENT);
     }
 
-    return [$server, $client];
+    return [$server, $client, $socket];
 }
 
 function isWritable($stream): bool
@@ -36,10 +37,10 @@ function isWritable($stream): bool
     return stream_select($read, $write, $except, 0, 20_000) === 1;
 }
 
-function fill($server): int
+function fill($server, int $chunkSize): int
 {
     $total = 0;
-    $chunk = str_repeat('x', 65536);
+    $chunk = str_repeat('x', $chunkSize);
     while (isWritable($server) && $total < 300_000_000) {
         $total += (int) @fwrite($server, $chunk);
     }
@@ -52,49 +53,101 @@ function timed(Closure $call): string
     $start = hrtime(true);
     $call();
 
-    return sprintf('%4d ms', (hrtime(true) - $start) / 1e6);
+    return sprintf('%6.1f ms', (hrtime(true) - $start) / 1e6);
+}
+
+function readAll($client): string
+{
+    $total = 0;
+    $idleSince = microtime(true);
+    while (!feof($client) && microtime(true) - $idleSince < 2) {
+        $data = @fread($client, 262_144);
+        if ($data === false || $data === '') {
+            usleep(1000);
+            continue;
+        }
+        $total += strlen($data);
+        $idleSince = microtime(true);
+    }
+
+    return sprintf('%9d, %s', $total, feof($client) ? 'end' : 'no end');
 }
 
 $cases = [
-    'close' => [],
-    'shutdown both, close' => [STREAM_SHUT_RDWR],
-    'shutdown write, close' => [STREAM_SHUT_WR],
-    'no linger, close' => ['linger'],
+    'nothing' => [],
+    'raise' => ['raise'],
+    'shutdown, raise' => ['shutdown', 'raise'],
+    'raise, shutdown' => ['raise', 'shutdown'],
+    'raise, reset' => ['raise', 'reset'],
+];
+$steps = [
+    'raise' => static fn($stream, Socket $socket) => socket_set_option($socket, SOL_SOCKET, SO_SNDBUF, 0x7FFFFFFF),
+    'reset' => static fn($stream, Socket $socket) => socket_set_option($socket, SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0]),
+    'shutdown' => static fn($stream, Socket $socket) => stream_socket_shutdown($stream, STREAM_SHUT_RDWR),
 ];
 foreach ([false, true] as $tls) {
-    foreach (['idle client', 'client that does not read', 'client that left'] as $kind) {
-        foreach ($cases as $name => $steps) {
-            [$server, $client] = pair($file, $tls);
-            $filled = $kind === 'idle client' ? 0 : fill($server);
-            if ($kind === 'client that left') {
-                fclose($client);
-                usleep(50_000);
-            }
+    foreach ([65_536, 8_388_608] as $chunkSize) {
+        foreach ($cases as $name => $names) {
+            [$server, $client, $socket] = pair($file, $tls);
+            $sent = fill($server, $chunkSize);
             $before = isWritable($server) ? 'yes' : 'no';
-            $stepTime = '      -';
-            $after = $before;
-            foreach ($steps as $step) {
-                if ($step === 'linger' && !extension_loaded('sockets')) {
-                    continue;
+            $result = 'yes';
+            $stepTime = timed(static function () use ($names, $steps, $server, $socket, &$result): void {
+                foreach ($names as $step) {
+                    $result = @$steps[$step]($server, $socket) ? $result : 'no';
                 }
-                $stepTime = timed(static fn() => $step === 'linger'
-                    ? socket_set_option(socket_import_stream($server), SOL_SOCKET, SO_LINGER, ['l_onoff' => 1, 'l_linger' => 0])
-                    : @stream_socket_shutdown($server, $step));
-                $after = isWritable($server) ? 'yes' : 'no';
-            }
-            $closeTime = timed(static fn() => fclose($server));
+            });
+            $after = isWritable($server) ? 'yes' : 'no';
+            $closeTime = timed(static function () use (&$server, &$socket): void {
+                $server = null;
+                $socket = null;
+            });
             printf(
-                "%-5s %-26s %-22s sent %9d | writable %-3s | step %s, then writable %-3s | close %s\n",
+                "RESULT %-5s chunk %7d %-16s sent %9d | writable %-3s | step %s ok %-3s writable %-3s | close %s | received %s\n",
                 $tls ? 'TLS' : 'plain',
-                $kind,
+                $chunkSize,
                 $name,
-                $filled,
+                $sent,
                 $before,
                 $stepTime,
+                $result,
                 $after,
                 $closeTime,
+                readAll($client),
             );
         }
     }
 }
+
+$connects = ['refused' => 'tcp://127.0.0.1:1', 'no answer' => 'tcp://10.255.255.1:389'];
+foreach ($connects as $name => $address) {
+    $stream = @stream_socket_client($address, $code, $message, flags: STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT);
+    if ($stream === false) {
+        printf("RESULT connect %-10s failed at once: %s\n", $name, $message);
+        continue;
+    }
+    stream_set_blocking($stream, false);
+    $read = null;
+    $write = $except = [$stream];
+    $waitTime = timed(static function () use (&$read, &$write, &$except): void {
+        stream_select($read, $write, $except, 3);
+    });
+    $closeTime = timed(static function () use (&$stream, &$write, &$except): void {
+        $write = $except = $stream = null;
+    });
+    printf("RESULT connect %-10s waited %s | close %s\n", $name, $waitTime, $closeTime);
+}
+
+$listener = stream_socket_server('tcp://127.0.0.1:0');
+printf("RESULT listener close %s\n", timed(static function () use (&$listener): void {
+    $listener = null;
+}));
+
+[$server, $client] = pair($file, false);
+$importTime = timed(static function () use ($server): void {
+    for ($i = 0; $i < 10_000; $i++) {
+        socket_import_stream($server);
+    }
+});
+printf("RESULT 10,000 imports %s\n", $importTime);
 unlink($file);
