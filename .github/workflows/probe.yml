@@ -7,17 +7,48 @@ permissions:
   contents: read
 
 jobs:
-  goodbye:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 6
+  speed:
+    runs-on: windows-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include:
+          - name: as today
+          - name: temp folder on D
+            temp: 'D:\a\_temp'
+          - name: temp folder on D and opcache
+            temp: 'D:\a\_temp'
+            ini: opcache.enable=1, opcache.enable_cli=1, opcache.file_cache=D:\a\_temp\opcache, opcache.file_cache_only=1
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: gate
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/fiber-windows
+          path: ldap
+      - run: mkdir -p D:/a/_temp/opcache
+        shell: bash
+      - if: matrix.temp
+        shell: bash
+        run: |
+          echo 'TEMP=${{ matrix.temp }}' >> "$GITHUB_ENV"
+          echo 'TMP=${{ matrix.temp }}' >> "$GITHUB_ENV"
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.5'
+          php-version: '8.4'
+          extensions: pdo_sqlite, sockets, opcache
+          ini-values: ${{ matrix.ini }}
           coverage: none
-      - run: php gate/goodbye.php
+          tools: composer:2.9
+      - run: composer install --no-progress --prefer-dist --optimize-autoloader
+        working-directory: ldap
+      - run: php gate/gate/start.php ldap
+      - run: composer run-script test-integration
+        working-directory: ldap
+        if: always()
+      - run: composer run-script test-unit
+        working-directory: ldap
+        if: always()
