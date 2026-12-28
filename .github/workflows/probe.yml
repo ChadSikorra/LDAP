@@ -7,23 +7,35 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  events:
     runs-on: windows-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.2', '8.4', '8.5', '8.6']
-    defaults:
-      run:
-        shell: bash
-    env:
-      OPENSSL_CONF: C:\Program Files\Common Files\SSL\openssl.cnf
+        php: ['8.3', '8.5', '8.6']
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: openssl, sockets
+          extensions: sockets
           coverage: none
-      - run: php gate/probe.php
+      - run: php gate/ctrl.php
+      - run: php gate/ports.php
+
+  commits:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: pdo_sqlite
+          coverage: none
+      - run: php gate/commits.php
