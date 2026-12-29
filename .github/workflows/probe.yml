@@ -7,70 +7,44 @@ permissions:
   contents: read
 
 jobs:
-  speed:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+  repeat:
+    runs-on: windows-latest
+    timeout-minutes: 38
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        php: ['8.6']
-        round: [1, 2]
-        include:
-          - { os: windows-latest, php: '8.4', round: 1 }
-          - { os: ubuntu-latest, php: '8.4', round: 1 }
-    name: ${{ matrix.os }} ${{ matrix.php }} ${{ matrix.round }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: ldap
-    env:
-      JIT: -dopcache.enable_cli=1 -dopcache.jit_buffer_size=128M -dopcache.jit=function
-      PLAIN: -dopcache.enable_cli=1 -dopcache.jit=disable
-      LOAD: ../gate/gate/load.php --features=baseline --clients=8 --duration=10 --seed=1000
-      WRITES: add=50,modify=40,delete=10
-      READS: search-read=60,search-eq=40
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    name: Repeat ${{ matrix.copy }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: gate
       - uses: actions/checkout@v4
         with:
-          ref: feat/fiber-windows
+          ref: adb78e0c47d07e900d9617ebe5680f4ac7430c83
           path: ldap
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: ${{ matrix.php }}
-          extensions: pdo_sqlite, sockets, pcntl, opcache
+          php-version: '8.6'
+          extensions: pdo_sqlite, sockets, gmp
           coverage: none
           tools: composer:2.9
+        env:
+          debug: true
+      - name: Debugger
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          if (-not (Test-Path $cdb)) { choco install windows-sdk-10-version-2004-windbg -y --no-progress | Select-Object -Last 5 }
+          Test-Path $cdb
+          Get-ChildItem (Split-Path (Get-Command php).Source) -Filter *.pdb | Select-Object -First 3 -ExpandProperty Name
       - run: composer install --no-progress --prefer-dist --optimize-autoloader
-      - name: Machine
+        working-directory: ldap
+      - name: Repeat the integration tests
+        working-directory: ldap
+        shell: powershell
         run: |
-          nproc
-          grep -m1 'model name' /proc/cpuinfo || true
-          if [ "$RUNNER_OS" = Windows ]; then powershell -NoProfile -Command '(Get-MpComputerStatus).RealTimeProtectionEnabled'; fi
-      - name: Costs
-        run: |
-          php $JIT ../gate/gate/costs.php jit
-          php $PLAIN ../gate/gate/costs.php nojit
-      - name: Writes in the default temp folder
-        if: always()
-        run: php $JIT $LOAD --port=10501 --mix=$WRITES
-      - name: Use the work drive
-        if: runner.os == 'Windows'
-        run: |
-          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Writes
-        if: always()
-        run: php $JIT $LOAD --port=10502 --mix=$WRITES
-      - name: Mixed
-        if: always()
-        run: php $JIT $LOAD --port=10503
-      - name: Mixed without JIT
-        if: always()
-        run: php $PLAIN $LOAD --port=10504 --no-jit
-      - name: Reads
-        if: always()
-        run: php $JIT $LOAD --port=10505 --mix=$READS
+          $env:TMP = $env:RUNNER_TEMP
+          & "$env:GITHUB_WORKSPACE\gate\gate\watch.ps1" -TestArguments '--testsuite integration' -Rounds 8
+          exit $LASTEXITCODE
