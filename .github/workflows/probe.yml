@@ -8,19 +8,28 @@ permissions:
 
 jobs:
   speed:
-    runs-on: windows-latest
-    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest, ubuntu-latest]
+        php: ['8.6']
+        round: [1, 2]
         include:
-          - name: as today
-          - name: temp folder on D
-            temp: 'D:\a\_temp'
-          - name: temp folder on D and opcache
-            temp: 'D:\a\_temp'
-            ini: opcache.enable=1, opcache.enable_cli=1, opcache.file_cache=D:\a\_temp\opcache, opcache.file_cache_only=1
-    name: ${{ matrix.name }}
+          - { os: windows-latest, php: '8.4', round: 1 }
+          - { os: ubuntu-latest, php: '8.4', round: 1 }
+    name: ${{ matrix.os }} ${{ matrix.php }} ${{ matrix.round }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ldap
+    env:
+      JIT: -dopcache.enable_cli=1 -dopcache.jit_buffer_size=128M -dopcache.jit=function
+      PLAIN: -dopcache.enable_cli=1 -dopcache.jit=disable
+      LOAD: ../gate/gate/load.php --features=baseline --clients=8 --duration=10 --seed=1000
+      WRITES: add=50,modify=40,delete=10
+      READS: search-read=60,search-eq=40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,26 +38,39 @@ jobs:
         with:
           ref: feat/fiber-windows
           path: ldap
-      - run: mkdir -p D:/a/_temp/opcache
-        shell: bash
-      - if: matrix.temp
-        shell: bash
-        run: |
-          echo 'TEMP=${{ matrix.temp }}' >> "$GITHUB_ENV"
-          echo 'TMP=${{ matrix.temp }}' >> "$GITHUB_ENV"
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.4'
-          extensions: pdo_sqlite, sockets, opcache
-          ini-values: ${{ matrix.ini }}
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite, sockets, pcntl, opcache
           coverage: none
           tools: composer:2.9
       - run: composer install --no-progress --prefer-dist --optimize-autoloader
-        working-directory: ldap
-      - run: php gate/gate/start.php ldap
-      - run: composer run-script test-integration
-        working-directory: ldap
+      - name: Machine
+        run: |
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          if [ "$RUNNER_OS" = Windows ]; then powershell -NoProfile -Command '(Get-MpComputerStatus).RealTimeProtectionEnabled'; fi
+      - name: Costs
+        run: |
+          php $JIT ../gate/gate/costs.php jit
+          php $PLAIN ../gate/gate/costs.php nojit
+      - name: Writes in the default temp folder
         if: always()
-      - run: composer run-script test-unit
-        working-directory: ldap
+        run: php $JIT $LOAD --port=10501 --mix=$WRITES
+      - name: Use the work drive
+        if: runner.os == 'Windows'
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Writes
         if: always()
+        run: php $JIT $LOAD --port=10502 --mix=$WRITES
+      - name: Mixed
+        if: always()
+        run: php $JIT $LOAD --port=10503
+      - name: Mixed without JIT
+        if: always()
+        run: php $PLAIN $LOAD --port=10504 --no-jit
+      - name: Reads
+        if: always()
+        run: php $JIT $LOAD --port=10505 --mix=$READS
