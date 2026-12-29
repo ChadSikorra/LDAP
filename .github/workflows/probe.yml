@@ -7,14 +7,18 @@ permissions:
   contents: read
 
 jobs:
-  repeat:
-    runs-on: windows-latest
-    timeout-minutes: 38
+  worker:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    name: Repeat ${{ matrix.copy }}
+        os: [windows-latest]
+        php: ['8.3', '8.4', '8.5', '8.6']
+        include:
+          - { os: ubuntu-latest, php: '8.3' }
+          - { os: ubuntu-latest, php: '8.6' }
+    name: ${{ matrix.os }} ${{ matrix.php }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,26 +29,12 @@ jobs:
           path: ldap
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.6'
-          extensions: pdo_sqlite, sockets, gmp
+          php-version: ${{ matrix.php }}
+          extensions: pdo_sqlite, sockets, posix
           coverage: none
           tools: composer:2.9
-        env:
-          debug: true
-      - name: Debugger
-        continue-on-error: true
-        shell: powershell
-        run: |
-          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-          if (-not (Test-Path $cdb)) { choco install windows-sdk-10-version-2004-windbg -y --no-progress | Select-Object -Last 5 }
-          Test-Path $cdb
-          Get-ChildItem (Split-Path (Get-Command php).Source) -Filter *.pdb | Select-Object -First 3 -ExpandProperty Name
       - run: composer install --no-progress --prefer-dist --optimize-autoloader
         working-directory: ldap
-      - name: Repeat the integration tests
-        working-directory: ldap
-        shell: powershell
-        run: |
-          $env:TMP = $env:RUNNER_TEMP
-          & "$env:GITHUB_WORKSPACE\gate\gate\watch.ps1" -TestArguments '--testsuite integration' -Rounds 8
-          exit $LASTEXITCODE
+      - name: Worker
+        shell: bash
+        run: VENDOR="$GITHUB_WORKSPACE/ldap/vendor" php gate/gate/worker.php
